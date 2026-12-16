@@ -29,7 +29,7 @@ The core is a state machine fed by a weighted queue. Each piece of work moves th
 - **Accepted**: the only done state. The current result passed the whole loop in section 6.
 - **Uses link**: a record that one result relied on another, and whether it *refers to* it or *contains* a copy of it. Links are recorded each time a result is checked, and those from its latest passed check are the ones that count. A parent refers to a child whose work stays in its own place, such as code on trunk, and contains one whose text was copied in. If unsure, it counts as a copy.
 - **Job**: one piece and one duty of a role, such as "QA for piece 12" or "plan review for piece 12". Jobs are what workers claim.
-- **Model family**: a label set on each configured model, such as Claude or Gemini. "Different family" rules use this label.
+- **Model family**: a label on each model in a worker's configuration, such as Claude or Gemini. It is used to prefer a different family for checking work.
 - **Profile**: the quality rules for a kind of work, such as code, research or writing (section 10).
 
 ## 4. Roles
@@ -49,9 +49,18 @@ Everything else (scheduling, leases, running tests, limits, recording links, cou
 
 **Why the technical writer is separate.** Impl has spent its whole run on its own intentions, and describes what it meant to build. The writer starts clean. It sees the spec, the interface, the test results and the solution, and nothing else, so it can only describe what is there.
 
-**Different families.** The auditor must be from a different family than the architect, impl or QA whose work it is judging, and the breaker from a different family than QA. A challenge is judged by a third family, which neither built nor first audited the work. So a project needs **at least three families**, such as Claude, Gemini and GPT, and a run cannot start without them. The server fixes each piece's families when it is created, so an allowed auditor always remains.
+**Use what is there.** Each worker is configured with the models it can run, and tells the server when it connects. The server works with whatever is connected at that moment. No number of models or families is ever required, and nothing waits for a model that is not there.
 
-**Choosing models.** Cheap models go where a later step catches mistakes; strong models go where a mistake would pass silently or spread. After two failed attempts, impl moves up to a stronger model. The harness records cost per accepted piece, and how often audits fail, for each model and role. Those numbers decide the assignments over time.
+**Prefer an independent check.** When a job checks someone else's work, the server picks the best available, in this order:
+
+1. a model from a family that has not worked on the piece
+2. a model from a different family than the one that did the work being checked
+3. a different model from the same family
+4. the same model, in a fresh run with no memory of the work
+
+Even the last is a real check, because the checker starts clean and writes its blind tests first. But models of one family tend to share blind spots. So each result's facts say how independent its checks were, and the TUI shows it. If a better checker connects later, Tyler can ask for those results to be audited again.
+
+**Choosing models.** Where there is a choice, cheap models go where a later step catches mistakes; strong models go where a mistake would pass silently or spread. After two failed attempts, impl moves up to a stronger model. The harness records cost per accepted piece, and how often audits fail, for each model and role. Those numbers decide the assignments over time.
 
 ## 5. State machine and queue
 
@@ -91,7 +100,7 @@ Only the server moves a piece out of Accepted, and only for a recorded reason. T
                 evidence that THIS result is wrong
    Accepted ───────────────────────────────────────> Challenged
       ^                                                  │
-      │      second auditor, other family, disagrees     │
+      │          a second, fresh auditor disagrees       │
       ├──────────────────────────────────────────────────┤
       │                                                  │ agrees
       │                                                  v
@@ -112,7 +121,7 @@ Only the server moves a piece out of Accepted, and only for a recorded reason. T
 | State | How it gets there | Waiting for | Next |
 |---|---|---|---|
 | Accepted | Passed the whole loop | Nothing | Challenged or Suspect |
-| Challenged | An auditor, another agent or Tyler reports a fault in this result, with evidence | An auditor from another family to confirm it | Accepted, if the evidence fails. Otherwise the result is revoked, and the piece goes to Building, or to Designing if the plan or spec caused it |
+| Challenged | An auditor, another agent or Tyler reports a fault in this result, with evidence | A second, fresh auditor to confirm it | Accepted, if the evidence fails. Otherwise the result is revoked, and the piece goes to Building, or to Designing if the plan or spec caused it |
 | Suspect | Something it uses was challenged, revoked or replaced; a test that approved it had a hole; the auditor that accepted it proved unreliable; its spec changed; or an outside commit changed it | Everything it uses to be accepted again, then a recheck (section 9) | Accepted, when every reason is closed. Building, if the recheck fails or it contains a copy of something replaced; the old result is then revoked. Designing, if its spec, its split or an interface it uses has to change |
 
 A piece in either state cannot be used, published, deployed or counted as done. Section 9 covers the details.
@@ -145,7 +154,7 @@ Leases exist because machines crash, sleep and lose their network, not because w
 - **One heartbeat per worker**, listing the jobs it is running (starting value: every 15 seconds). Once listed, a job that goes missing from the list is released at once. After a period of silence (starting value: 2 minutes), all of that worker's jobs are released. Silence is not counted while the server itself is down.
 - **Job tokens.** Each assignment gets a new random token. The server rejects every call carrying a token that was taken away, so a laptop that wakes up late cannot overwrite newer work. After a job ends normally, its token can only repeat calls already answered.
 - **Time limits.** The worker stops any agent that runs past its limit. Test runs have their own lease, time, memory and disk limits.
-- **Outages are not failures.** A job that ends because of a provider, login, network, disk or lost machine does not use up an attempt. It is retried with growing delays, then moved to another allowed model. The exception is a piece that loses three workers: after that it counts, and the piece runs alone with tight limits.
+- **Outages are not failures.** A job that ends because of a provider, login, network, disk or lost machine does not use up an attempt. It is retried with growing delays, then moved to another model if one is available. The exception is a piece that loses three workers: after that it counts, and the piece runs alone with tight limits.
 
 ## 6. The loop for one piece
 
@@ -188,7 +197,7 @@ The run's goal is always judged against Tyler's original words, not only the req
 
 ### Requirements that code cannot test
 
-Two auditors, from different families than impl, judge them against a written rubric. Both must pass it. Impl sees the rubric, and on failure sees the line, the passage and the reason, since there is no hidden case to protect. Anything taken from a source must quote it. The server saves a copy of the source and checks that the quote is in it.
+Two separate auditor runs, as independent as the available models allow, judge them against a written rubric. Both must pass it. Impl sees the rubric, and on failure sees the line, the passage and the reason, since there is no hidden case to protect. Anything taken from a source must quote it. The server saves a copy of the source and checks that the quote is in it.
 
 ## 7. Getting unstuck
 
@@ -216,7 +225,7 @@ The swarm also stops for Tyler if the original goal, or a top-level piece Tyler 
 A project holds its runs, accepted results, house rules, profile and settings. Settings are:
 
 - **Visibility**: `hidden` (default) or `public`. This affects only the public site (section 13). The TUI always shows every project, with its visibility marked.
-- **Allowed models and workers.** There is no default: Tyler chooses when creating the project, so private code never reaches a provider by accident.
+- **Models and workers**: everything connected, unless Tyler limits the project to certain workers or models, for example to keep private code away from a provider.
 - **Priority and limits** (sections 5 and 12).
 - **Trunk branch**: `main` unless changed, for code projects.
 
@@ -278,7 +287,7 @@ Any agent that finds a fault in an accepted piece can report it, and so can Tyle
 Example: C uses B, and B uses A. Someone reports a fault in A.
 
 1. **A becomes Challenged. B and C become Suspect**, at once, however far it goes. Unfinished pieces that use any of them are parked. `last-good` moves back. Nothing is rebuilt or rechecked yet.
-2. **An auditor from another family checks the evidence.**
+2. **A second, fresh auditor checks the evidence.** It is never the run that raised the challenge or the one that first accepted A.
    - **Not confirmed:** A returns to Accepted. B and C are restored without a recheck, because nothing they rely on has changed.
    - **Confirmed:** A's result is revoked for ever. A goes back to Building, or to Designing if the plan or spec caused it.
 3. **A goes through the whole loop again** and is accepted with a new result. The evidence becomes one of its tests.
@@ -324,10 +333,10 @@ An auditor that approves everything looks the same as a good one when nothing is
 - **The auditor is not told**, and the piece's own state is never affected. Planted results can never be accepted or used.
 - **A catch counts only if the verdict names the broken requirement.** Rejecting good work counts against the auditor, so rejecting everything does not look perfect.
 - **When one is missed:**
-  1. Everything that model accepted since its last catch becomes suspect, along with everything downstream. Another family audits what that model accepted. Whatever passes unchanged is restored, and so is everything above it, because nothing has changed.
+  1. Everything that model accepted since its last catch becomes suspect, along with everything downstream. The most independent auditor available audits what that model accepted. Whatever passes unchanged is restored, and so is everything above it, because nothing has changed.
   2. The model goes on trial. It audits only planted work until it gets 10 in a row right (starting value), then returns.
-  3. A model that misses more than 10% over time (starting value) is no longer used for auditing.
-- If every auditor is on trial, accepting waits. It appears under "Needs you" only if none can pass.
+  3. A model that misses more than 10% over time (starting value) audits only when nothing better is connected. Its results say so, and Tyler is told.
+- If every auditor is on trial, accepting waits for the first to pass. If none can, the one with the best record carries on, its results say so, and Tyler is told.
 
 ## 10. Quality
 
@@ -422,9 +431,10 @@ The same program runs locally or in Kubernetes. Only the surroundings differ, an
 | Public site | Off unless started | Its own pod behind an HTTPS ingress |
 
 - **One active server.** A database lock makes sure only one copy runs the state machine, even during a rolling update. State is in Postgres, so a restarted pod resumes the run.
+- **Models belong to workers.** A worker's own configuration file lists the agent tools and models on that machine, with each model's family and strength. The server learns them when the worker connects, and adjusts as workers come and go.
 - **Workers connect out to the server**, never the other way round, so a machine at home can work for a server in a cluster. Each has its own token, can be limited to certain projects, and can be cancelled in the TUI. They speak HTTP and JSON; a worker says which models it can run, and the server picks. If another live worker could do the audit, the machine that built a piece does not audit it.
 - **Subscription logins do not go into the cluster.** Workers using Claude Code or agy subscriptions run on the machines that hold those logins. Workers in the cluster use API keys, such as OpenRouter, from Secrets.
-- **`balto doctor`** checks the database, containers, disk, keys, workers and every configured model, and says how to fix what it finds. It also proves that test runners really have no outside network; if they do, no work runs.
+- **`balto doctor`** checks the database, containers, disk, keys, workers and every model they offer, and says how to fix what it finds. It also proves that test runners really have no outside network; if they do, no work runs.
 - **`balto backup`** saves the database, file store and git clone together. After a restore, old job tokens are refused, and trunk commits the database does not know are treated as outside commits.
 - **Upgrades** take a backup first. Workers on a different version get no new work.
 - **Clean-up** removes old containers, images and working copies. Specs, tests, accepted results, verdicts and state history are always kept.
@@ -444,13 +454,13 @@ The TUI controls the swarm. The web view only watches it. Anything private is se
 **Before any TUI work, read `design-skills/tui-design/SKILL.md` and follow it.** It is a pinned copy of https://github.com/diegomarino/tui-design (commit bc81639). It is deliberately not installed as a skill; it applies to this project only. Follow its Design branch first (three concepts, then mockups of every screen in each state and size), and write TUI code only after Tyler has approved the mockups. The TUI is built in Go with Bubble Tea v2.
 
 1. **Projects**: the opening screen. Every project, hidden ones included, with its state, what it needs from Tyler, and whether the public can see it. Create, pause, archive and change settings here.
-2. **Start a run**: enter a goal, or send one from a file with `ssh host run <project> < goal.md`. The proposal shows Tyler's own words beside the numbered requirements taken from them, with anything unmatched highlighted; what the architect assumed or found unclear; the top-level pieces and how each will be checked; the house rules; and the limits. Approve, edit, or send it back with comments. `--yes` skips approval, but a second model family must agree that the requirements cover the goal. Lower levels are planned later without asking.
+2. **Start a run**: enter a goal, or send one from a file with `ssh host run <project> < goal.md`. The proposal shows Tyler's own words beside the numbered requirements taken from them, with anything unmatched highlighted; what the architect assumed or found unclear; the top-level pieces and how each will be checked; the house rules; and the limits. Approve, edit, or send it back with comments. `--yes` skips approval, but a fresh auditor must agree that the requirements cover the goal. Lower levels are planned later without asking.
 3. **Tree**: every piece with its state, collapsible, with counts per branch, search and filters.
 4. **Piece**: spec, plan, attempts, test results, audit, description, state history, and what it uses and is used by. Report a problem with an accepted piece here.
 5. **Agents**: who is working on what, on which model and machine, with live output. Can show one project or all.
 6. **Needs you**: everything that cannot continue without Tyler, across all projects: plans to approve, stuck pieces, goal changes, limits reached, expired logins, failed pushes, no worker or model able to do a job, and no trusted auditor. Each entry says what is blocked, since when, and what can be done. If `BALTO_NOTIFY_URL` is set, the server also sends a short message such as "2 items need you", with no names or content.
 7. **Health**: queue lengths, whether the recheck backlog is growing, spend against limits, cost per accepted piece by model, revocations, and auditor results.
-8. **Models and workers**: each model's family, strength, login and allowed roles; each worker's token, projects and status.
+8. **Workers and models**: each worker's status, token and projects, and the models it offers, with their family, strength and audit record. Models are set up in the worker's own configuration, not here.
 
 When a run finishes, the server writes a **report**: each requirement and how it was checked, what was delivered and where, known limits, assumptions, and cost. `report` and `export` print the report and the output, so they work over SSH too. If something is revoked later, the report says so.
 
@@ -538,7 +548,7 @@ Publishing needs two switches, both set by Tyler and shown in the TUI:
 
 - Agents run in containers with only their piece's working copy and a new, empty home folder, destroyed afterwards. Past sessions and other projects are never in reach.
 - Network access goes only through an allowlist. Web tools run by the model provider are turned off, because they bypass it.
-- Model logins are held by the worker program outside the container wherever the tool allows it. A tool that needs its login inside is marked as less safe in the Models screen.
+- Model logins are held by the worker program outside the container wherever the tool allows it. A tool that needs its login inside is marked as less safe in the Workers and models screen.
 - Agent output and fetched pages are treated as data, never as instructions to the harness.
 - Subscription logins stay on the machine that owns them and are never sent to the server.
 - SSH gives access to the TUI and nothing else: keys only, no shell, no file transfer and no port forwarding.
@@ -583,7 +593,7 @@ Workers on strangers' machines, controlling the swarm from the web, and training
 ## 18. Known risks
 
 - **A wrong top-level spec** makes the whole swarm accurately solve the wrong problem. Hence the one approval at the start, and judging the goal against Tyler's original words.
-- **Shared blind spots**: if all models misread a requirement the same way, every role can agree and be wrong.
+- **Shared blind spots**: if all models misread a requirement the same way, every role can agree and be wrong. This is likelier when only one family is connected.
 - **Cost per piece** is high: eight agent runs even when nothing fails (design, plan review, QA, breaker, impl, audit, description, description check). Pieces that are too small are wasteful.
 - **Rechecks can still be large.** A fault that really changes how something widely used behaves means auditing most of what uses it. If faults are found faster than rechecks finish, new work slows to a stop, because accuracy comes first. The Health screen shows whether the backlog is growing.
 - **Stopping early is a judgement, not a proof.** Comparing behaviour can miss a difference. Random full rechecks beyond the stopping point measure how often.
