@@ -10,7 +10,8 @@ Status: design only. No code yet. The design is in [docs/design.md](docs/design.
 
 | Path | What |
 |---|---|
-| `docs/design.md` | The one design spec. Git keeps its history; there are no draft copies |
+| `docs/design.md` | The design, to read and approve. Git keeps its history; there are no draft copies |
+| `docs/build-reference.md` | Detail for building it: tools, screens, landing rules, deployment, test cases. `design.md` wins if they disagree |
 | `design-skills/` | Pinned copies of third-party skills, read before any TUI or web work. Not installed as agent skills |
 
 ## Design skills
