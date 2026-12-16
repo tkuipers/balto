@@ -412,7 +412,12 @@ Every state transition is tested with scripted fake agents, at no model cost. Th
 
 ## 16. Build order
 
-1. **State machine and queue** with fake agents and plain commands. Includes projects, runs, splitting, dependencies, challenges, rechecks and the worker protocol. Test runs, behaviour comparison and link finding are scripted too. Planted fakes, money limits and the merge queue wait for stage 2.
+1. **State machine and queue** with fake agents and plain commands, in three parts, each tested before the next:
+   - **1a. One piece, start to finish**: database, states, queue, workers and leases.
+   - **1b. Many pieces**: proposals and approval, splitting, combining, dependencies, parking and getting unstuck.
+   - **1c. When accepted work is wrong**: challenges, suspects, revoking and rechecks.
+
+   Test runs, behaviour comparison and link finding are scripted too. Planted fakes, money limits and the merge queue wait for stage 2.
 2. **Real agents**: Claude Code, agy, Codex and OpenRouter, with the code profile, build environments and the merge queue, on single pieces and then small trees. Includes a plain `watch` command showing live activity and the tree.
 3. **TUI**, locally and over SSH.
 4. **Web view**: the public site.
