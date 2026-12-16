@@ -1,6 +1,6 @@
 # Balto: design spec
 
-Date: 2026-12-16. Status: draft 3, after six reviews. No code exists yet.
+Date: 2026-12-16. Status: design, for Tyler's review. No code exists yet.
 Balto is an autonomous agent swarm harness, named after the sled dog of the 1925 serum run.
 Numbers marked "starting value" are guesses to be tuned.
 
@@ -27,8 +27,8 @@ The core is a state machine fed by a weighted queue. Each piece of work moves th
 - **Plan**: how a piece will be done. Its interface, approach, constraints, and the accepted pieces it will use.
 - **Result**: one attempt at a piece. Results never change; a fix is a new result. A revoked result stays revoked for ever.
 - **Accepted**: the only done state. The current result passed the whole loop in section 6.
-- **Uses link**: a record that one result relied on another, and whether it *refers to* it or *contains* a copy of it.
-- **Job**: one piece and one role, such as "QA for piece 12". Jobs are what workers claim.
+- **Uses link**: a record that one result relied on another, and whether it *refers to* it or *contains* a copy of it. Links are recorded each time a result is checked, and those from its latest passed check are the ones that count. A parent refers to a child whose work stays in its own place, such as code on trunk, and contains one whose text was copied in. If unsure, it counts as a copy.
+- **Job**: one piece and one duty of a role, such as "QA for piece 12" or "plan review for piece 12". Jobs are what workers claim.
 - **Model family**: a label set on each configured model, such as Claude or Gemini. "Different family" rules use this label.
 - **Profile**: the quality rules for a kind of work, such as code, research or writing (section 10).
 
@@ -37,7 +37,7 @@ The core is a state machine fed by a weighted queue. Each piece of work moves th
 | Role | Does | Must not | Starting model |
 |---|---|---|---|
 | Architect | For every piece, either splits it (child specs and the interfaces between them) or plans it. Reviews combined work as a whole | Approve results | Strong |
-| QA | Writes tests from the spec and interface | See the plan's approach or the solution before its first tests are locked | Strong |
+| QA | Writes tests from the spec and interface | See the plan's approach or the solution | Strong |
 | Breaker | Writes deliberately wrong answers to prove the tests work, and the fakes that test the auditor | See the tests it is trying to fool, or tell the auditor anything | Strong |
 | Impl | Builds from the plan, and combines finished children | See hidden tests, edit any test or check setting, decide to split, or describe its own work for others | Cheap |
 | Auditor | Reviews plans. Audits results with its own tests, first blind and then aimed at the solution. Judges what code cannot test. Confirms challenges. Settles disputes | Edit QA's tests or the solution. See the solution or QA's tests before its blind tests are locked | Strong |
@@ -49,7 +49,7 @@ Everything else (scheduling, leases, running tests, limits, recording links, cou
 
 **Why the technical writer is separate.** Impl has spent its whole run on its own intentions, and describes what it meant to build. The writer starts clean. It sees the spec, the interface, the test results and the solution, and nothing else, so it can only describe what is there.
 
-**Different families.** The auditor must be from a different family than the architect, impl or QA whose work it is judging, and the breaker from a different family than QA. A run cannot start unless its allowed models can fill every role under these rules.
+**Different families.** The auditor must be from a different family than the architect, impl or QA whose work it is judging, and the breaker from a different family than QA. A challenge is judged by a third family, which neither built nor first audited the work. So a project needs **at least three families**, such as Claude, Gemini and GPT, and a run cannot start without them. The server fixes each piece's families when it is created, so an allowed auditor always remains.
 
 **Choosing models.** Cheap models go where a later step catches mistakes; strong models go where a mistake would pass silently or spread. After two failed attempts, impl moves up to a stronger model. The harness records cost per accepted piece, and how often audits fail, for each model and role. Those numbers decide the assignments over time.
 
@@ -61,21 +61,23 @@ Everything else (scheduling, leases, running tests, limits, recording links, cou
 |---|---|---|
 | Designing | Architect, then a plan review | Building. Waiting on children, if split. Designing again, if the review fails |
 | Waiting on children | Every current child to be accepted | Building (impl combines them). Designing, if a child shows the split is wrong or incomplete |
-| Building | Impl, QA and breaker jobs | Testing, when all are in. Designing, if impl shows the plan does not work |
+| Building | Impl, QA and breaker jobs | Testing, when all are in. Arbitration, if impl disputes the plan |
 | Testing | Automatic checks and tests, on the server | Auditing. Building, on failure |
 | Auditing | Auditor, plus the architect for combined pieces | Describing. Building, on failure. Waiting on children, if a cleanup is ordered |
 | Describing | Technical writer, then the auditor checks the text | Landing. Describing again, if the text is wrong. Building, if the writer finds the code's own comments wrong |
 | Landing | Code: the merge queue. Other work: the final check, and any outside action | Accepted. Building, on a conflict or a failure it caused |
-| Parked | Something it needs to be accepted | The state it left, if that result is unchanged. Building, if it was replaced. Designing, if its interface changed or it was withdrawn |
+| Parked | Everything it uses to be accepted | The state it left, if nothing was replaced. Building, if something was. Designing, if an interface changed or something was withdrawn. Never further forward than the state it left |
 | Arbitration | A fresh auditor's ruling | Building. Designing, for this piece or its parent. Stuck |
 | Stuck | Tyler | Wherever Tyler sends it |
 | Withdrawn | Nothing | None. The piece is no longer wanted, and is never counted as done |
 
 From any working state:
 
-- to **Parked**, the moment something it uses stops being accepted
+- to **Parked**, the moment something it uses stops being accepted. Its agents are stopped, and no attempt is used
 - to **Arbitration**, when it runs out of attempts or someone raises a dispute
 - to **Withdrawn**, when its parent no longer wants it or its run is cancelled
+
+The working states are Designing, Building, Testing, Auditing, Describing, Landing and Arbitration. Parked, Stuck and Waiting on children can also be withdrawn. A piece in Waiting on children is never parked; it goes on waiting. A piece that has not started because something it needs is unfinished stays in Designing.
 
 ### How accepted work becomes unaccepted
 
@@ -101,7 +103,7 @@ Only the server moves a piece out of Accepted, and only for a recorded reason. T
         something it USES, or that APPROVED it, is in doubt
    Accepted ───────────────────────────────────────> Suspect
       ^                                                  │
-      │        every reason closed by a full recheck     │
+      │              every reason closed                 │
       ├──────────────────────────────────────────────────┤
       │                                                  │ recheck fails
       └── whole loop again, with a new result <───── Building
@@ -111,24 +113,28 @@ Only the server moves a piece out of Accepted, and only for a recorded reason. T
 |---|---|---|---|
 | Accepted | Passed the whole loop | Nothing | Challenged or Suspect |
 | Challenged | An auditor, another agent or Tyler reports a fault in this result, with evidence | An auditor from another family to confirm it | Accepted, if the evidence fails. Otherwise the result is revoked, and the piece goes to Building, or to Designing if the plan or spec caused it |
-| Suspect | Something it uses was challenged, revoked or replaced; a test that approved it had a hole; the auditor that accepted it proved unreliable; or an outside commit changed it | Everything it uses to be accepted again, then a full recheck | Accepted, when every reason is closed. Building, if the recheck fails or it contains a copy of something replaced |
+| Suspect | Something it uses was challenged, revoked or replaced; a test that approved it had a hole; the auditor that accepted it proved unreliable; its spec changed; or an outside commit changed it | Everything it uses to be accepted again, then a recheck (section 9) | Accepted, when every reason is closed. Building, if the recheck fails or it contains a copy of something replaced; the old result is then revoked. Designing, if its spec, its split or an interface it uses has to change |
 
 A piece in either state cannot be used, published, deployed or counted as done. Section 9 covers the details.
 
-**Two events at once.** Accepting a piece and challenging a result lock the same rows. A piece is accepted only if every result it uses, and every child, is accepted at that same moment.
+A suspect piece can also be challenged. If that challenge fails, it returns to Suspect while other reasons remain. If no auditor can finish a challenge or recheck, the piece stays as it is and appears under "Needs you".
+
+**Two events at once.** Accepting a piece and challenging a result both lock the project first. A piece is accepted only if every result it uses, and every child, is accepted at that same moment.
 
 Every transition is logged with its reason and evidence. That log explains why any piece was accepted, and lets a run resume after a crash.
 
 ### Runs
 
-A run is **proposed**, **active**, **paused**, **finished** or **cancelled**. Pause gives out no new work and lets current agents finish. Stop now ends them too, without using up attempts. Cancelling keeps accepted results, and asks whether landed code that nothing calls should stay or be reverted.
+A run is **proposed**, **active**, **paused**, **finished** or **cancelled**. Pause gives out no new work and lets current agents finish. Stop now ends them too, without using up attempts. Cancelling keeps accepted results, and asks whether landed code that nothing calls should stay or be reverted. A proposed run may only design and review its first level.
+
+**Repairs outlive the run.** Fixing and rechecking accepted work goes on while the run that made it is paused or finished, and stops only when the project is paused. Work from a cancelled run is repaired only if something still uses it. A finished run whose goal comes into doubt is shown as "finished, goal in doubt".
 
 ### Queue
 
 - **Workers claim jobs, not pieces**, so QA, breaker and impl can work on one piece at once. Claims use Postgres row locking (`FOR UPDATE SKIP LOCKED`), so two workers never get the same job.
 - **The queue is not stored separately.** It is a query for jobs that are ready, highest weight first. State and queue cannot disagree.
 - **Dependencies decide what is ready; weight decides what is next.** Weight can never let a blocked job run.
-- **Weight**, in order: fixes for revoked results, rechecks, audits, then new building. Within each, work that unblocks the most comes first, and branches close to finished come before new ones. Waiting time adds weight, so nothing is starved. The counts behind weight are kept up to date as things change, not worked out at claim time.
+- **Weight**, in order: judging challenges, fixes for revoked results, rechecks, audits and rulings, then everything else. Within each, work that unblocks the most comes first, and branches close to finished come before new ones. Waiting time adds weight within a kind of work, but never moves a job ahead of a more urgent kind. The counts behind weight are kept up to date as things change, not worked out at claim time.
 - **All projects share one queue.** Each has a priority, and every active project gets a minimum share of the agents.
 - **Backpressure.** When tests or audits fall behind, the server starts less new building in that project. It never holds back a fix for a revoked result.
 
@@ -136,8 +142,8 @@ A run is **proposed**, **active**, **paused**, **finished** or **cancelled**. Pa
 
 Leases exist because machines crash, sleep and lose their network, not because workers are distrusted. Agents know nothing about them.
 
-- **One heartbeat per worker**, listing the jobs it is running (starting value: every 15 seconds). A job missing from the list is released at once. After a period of silence (starting value: 2 minutes), all of that worker's jobs are released. Silence is not counted while the server itself is down.
-- **Job tokens.** Each assignment gets a new random token. The server rejects every call carrying an old one, so a laptop that wakes up late cannot overwrite newer work.
+- **One heartbeat per worker**, listing the jobs it is running (starting value: every 15 seconds). Once listed, a job that goes missing from the list is released at once. After a period of silence (starting value: 2 minutes), all of that worker's jobs are released. Silence is not counted while the server itself is down.
+- **Job tokens.** Each assignment gets a new random token. The server rejects every call carrying a token that was taken away, so a laptop that wakes up late cannot overwrite newer work. After a job ends normally, its token can only repeat calls already answered.
 - **Time limits.** The worker stops any agent that runs past its limit. Test runs have their own lease, time, memory and disk limits.
 - **Outages are not failures.** A job that ends because of a provider, login, network, disk or lost machine does not use up an attempt. It is retried with growing delays, then moved to another allowed model. The exception is a piece that loses three workers: after that it counts, and the piece runs alone with tight limits.
 
@@ -148,14 +154,15 @@ Leases exist because machines crash, sleep and lose their network, not because w
    - **QA** writes *example* tests first, which go to impl straight away. It then writes *hidden* tests.
    - **Breaker** writes wrong answers from the spec and interface: at least one for each requirement, breaking only that requirement.
    - **Impl** builds from the plan. It is told that it will not see all the tests and must handle edge cases itself.
-3. **Test the tests.** Together, the tests must reject an empty answer and every wrong answer, and each test must give the same result when repeated. A test that something must *stay* true need not reject an empty answer. The server keeps a table of requirements against tests, and nothing can be accepted while a requirement has no check.
+   When a piece returns to Building, only the roles whose work must change run again.
+3. **Test the tests.** Together, the tests must reject an empty answer and every wrong answer, and each test must give the same result when repeated. If they do not, QA fixes the tests or disputes the wrong answer. A test that something must *stay* true need not reject an empty answer. The server keeps a table of requirements against tests, and nothing can be accepted while a requirement has no check.
 4. **Run.** The server runs the automatic checks, the examples and the hidden tests. For automatic checks and examples, impl gets the full output. For a hidden test it gets only the requirement and the kind of failure: wrong answer, crash or too slow. Repeat until all pass.
 5. **Audit.** Each audit is a fresh run, in this order:
    1. **Blind tests.** The auditor sees only the spec and interface, and writes its own tests. They are locked before it sees anything else, so the code cannot bias them.
    2. **Targeted tests.** It then sees the plan, QA's tests, the solution and any open objections, and adds tests aimed at whatever looks weak.
    3. **Review.** Did the result pass for the right reason, and does it meet the quality rules? The verdict must name, for each requirement, the tests or judgement that prove it.
 
-   If an auditor test fails, the work returns to impl as in step 4. Valid auditor tests join the hidden set. An objection stays open across audits until one closes it with evidence.
+   The server runs the auditor's tests as they arrive and refuses a verdict until they finish. If one fails, the work returns to impl as in step 4. Valid auditor tests join the hidden set. An objection stays open across audits until one closes it with evidence.
 6. **Describe.** The technical writer describes the result for others (below).
 7. **Audit the description.** Every claim must match the solution and trace to a test or a judged requirement.
 8. **Land.** Code goes through the merge queue (section 8), and all its tests are run several times there (starting value: 5). Any failure counts.
@@ -171,7 +178,7 @@ Other agents read descriptions instead of code, so every word is paid for again 
 - **The server adds the facts itself**, outside the limit: the interface, taken from the code; how each requirement was checked; and what was not tested. The writer cannot leave these out or soften them.
 - **Agents load only what they need.** Searching returns summaries. Fetching one result returns its description and interface.
 
-The same word-count check applies to specs, plans, objections and rulings, each with its own limit.
+The same word-count check applies to specs (400), plans (600), objections (150) and rulings (200). Words are counted by splitting on spaces.
 
 ### Combining
 
@@ -185,7 +192,7 @@ Two auditors, from different families than impl, judge them against a written ru
 
 ## 7. Getting unstuck
 
-Impl gets a limited number of failed attempts (starting value: 5, moving to a stronger model after 2). Every other role gets 3. Then, in order:
+Impl gets a limited number of failed attempts (starting value: 5, moving to a stronger model after 2). Every other role gets 3. Counts are kept per piece and role, and start again after each step below, each new plan and each revoked result. Then, in order:
 
 1. A fresh auditor decides what is at fault: impl, a test, the plan, the spec, or an accepted piece this one uses. Any role can ask for this early by raising a dispute. Losing a dispute counts as a failed attempt.
 2. **Impl at fault:** a fresh impl on a different model, given the history of what failed.
@@ -193,12 +200,12 @@ Impl gets a limited number of failed attempts (starting value: 5, moving to a st
 4. **Plan at fault:** the architect writes a new plan, which may split the piece.
 5. **Spec at fault:** the parent's architect revises it, and the split review is repeated. Tests for changed requirements are retired and rewritten. A dropped requirement must be given to another piece. Work based on the old version goes back to Designing, or becomes suspect if accepted.
 6. **An accepted piece at fault:** it is challenged (section 9), and this piece parks until that is settled.
-7. **The parent is broken down a different way.** Children no longer wanted are withdrawn.
+7. **The parent is broken down a different way.** The new split names the children it keeps. Unaccepted children it does not name are withdrawn; accepted ones stay accepted but are no longer its children. This counts as a step on the parent's own list, so repeated failure climbs to the goal, and then to Tyler.
 8. **Last resort:** the piece is marked stuck and appears in the TUI with a summary of what was tried. Tyler can add guidance and retry, edit the spec, choose another model, ask for a different split, or cancel it. Unrelated work continues.
 
-A piece only moves down this list, never back up, so it cannot loop.
+**This cannot loop.** When attempts run out, the ruling may pick only a step below the last one used. If the fault it finds is higher up the list, it goes to step 7. Rulings on early disputes are carried out as ruled and do not move the piece down.
 
-The swarm also stops for Tyler if the original goal, or the top-level pieces he approved, would have to change. Runs started with `--yes` stop only for the goal.
+The swarm also stops for Tyler if the original goal, or a top-level piece Tyler approved, would have to change or be removed. Adding a top-level piece does not stop the run, but is shown in the TUI. Runs started with `--yes` stop only for the goal.
 
 **Splitting.** A child spec must cover strictly less than its parent. Past a depth of 12 (starting value), each further split needs a second plan review. There is no hard limit.
 
@@ -275,24 +282,38 @@ Example: C uses B, and B uses A. Someone reports a fault in A.
    - **Not confirmed:** A returns to Accepted. B and C are restored without a recheck, because nothing they rely on has changed.
    - **Confirmed:** A's result is revoked for ever. A goes back to Building, or to Designing if the plan or spec caused it.
 3. **A goes through the whole loop again** and is accepted with a new result. The evidence becomes one of its tests.
-4. **B is rechecked**, now that everything it uses is accepted. It passes and is accepted, or fails and is rebuilt.
-5. **Then C is rechecked**, and so on to the run's goal.
+4. **Every test downstream is run**, all the way to the goal, against the new A. This costs no model calls.
+5. **B gets a full recheck**, because something it uses directly was replaced.
+6. **C gets one only if B now behaves differently.** If B behaves as before, C sees no change, and passing its tests restores it.
 
 ### What a recheck is
 
-A full one. Every test is run against the current versions of what the piece uses, followed by a fresh audit and a check of the description. The auditor is shown the evidence that started it, and must add a test for how this piece behaves in that case.
+Two parts, because they cost very different amounts:
 
-**It goes all the way down.** B passing unchanged does not excuse C, because A's new behaviour can reach C through B. The only pieces not rechecked are those where nothing they rely on has changed.
+- **Tests** are run on everything downstream, however far it goes. They cost machine time but no model calls.
+- **A full recheck** adds a fresh audit and a check of the description. The auditor is shown the evidence that started it, and must add a test for how this piece behaves in that case.
+
+**Full rechecks follow the change, and stop where it stops.** A piece gets one when something it uses directly was replaced or now behaves differently. The server decides that, not an agent: it runs the piece with the old and the new version of what it uses, over every test, the evidence and generated inputs, and compares the results. If nothing differs, the pieces above it need only their tests. For text, "behaves differently" means the passages that others use have changed.
+
+**The stopping point is checked too.** Comparing can miss a difference that no input showed. So a random sample of pieces beyond it gets a full recheck anyway (starting value: 1 in 20, and at least one). If any fails, the recheck carries on from there, and for the rest of that fault it no longer stops early.
+
+**One recheck covers every open doubt.** Doubts that arrive while a piece is waiting are handled together. If another arrives during a recheck, that recheck does not clear it. The piece is accepted only when no reasons are left.
 
 **It always waits for what is underneath.** Rechecking B against a broken A would prove nothing.
 
-**Reasons are tracked one by one.** If a second doubt arrives during a recheck, that recheck does not clear it. The piece is accepted only when no reasons are left.
+**The goal is always audited in full**, once, when nothing under it is in doubt.
 
 **Copies are rebuilt, not rechecked.** If a piece contains text or code copied from a revoked result, testing it again would test the old copy.
 
+**A piece that keeps being rechecked is a design problem.** After 5 full rechecks (starting value), the architect looks at whether what it uses should be split behind a narrower interface.
+
+#### Why not audit everything downstream?
+
+Because the cost per piece grows with the project. In a simulation with 1% of pieces faulty, auditing everything downstream took about 2.5 audits per piece at 2,000 pieces and 11 at 32,000, or 82 when pieces were loosely connected. Stopping where behaviour was unchanged stayed at about 0.1 at every size in the modular case, assuming 70% of rechecked pieces behaved as before. Build systems such as Bazel stop the same way.
+
 ### Faults that spread sideways
 
-- **A test had a hole.** QA fixes the test first. Then every result it ever approved becomes suspect, not just those downstream.
+- **A test had a hole.** Every result it ever approved becomes suspect at once, not just those downstream. They are rechecked when QA has fixed the test.
 - **The same model may have made the same mistake elsewhere.** Other results by that model get an extra audit, the most relied-on first.
 
 ### Testing the auditor
@@ -303,7 +324,7 @@ An auditor that approves everything looks the same as a good one when nothing is
 - **The auditor is not told**, and the piece's own state is never affected. Planted results can never be accepted or used.
 - **A catch counts only if the verdict names the broken requirement.** Rejecting good work counts against the auditor, so rejecting everything does not look perfect.
 - **When one is missed:**
-  1. Everything that model accepted since its last catch becomes suspect, along with everything downstream. Another family audits it.
+  1. Everything that model accepted since its last catch becomes suspect, along with everything downstream. Another family audits what that model accepted. Whatever passes unchanged is restored, and so is everything above it, because nothing has changed.
   2. The model goes on trial. It audits only planted work until it gets 10 in a row right (starting value), then returns.
   3. A model that misses more than 10% over time (starting value) is no longer used for auditing.
 - If every auditor is on trial, accepting waits. It appears under "Needs you" only if none can pass.
@@ -343,7 +364,7 @@ A project's house rules can override 1 to 4, but not 5.
 - **Server** (Go): the state machine, queue, leases, limits and test runs. It is the only thing that can change a piece's state.
 - **Postgres**: all state, plus specs, plans, tests, descriptions and verdicts.
 - **Git**: code snapshots, as commits in the server's own clone.
-- **File store**: agent output and saved sources, kept out of the main database so that heavy output cannot slow it.
+- **File store**: snapshots of other work, agent output and saved sources, kept out of the main database so that heavy output cannot slow it.
 - **Workers** (the same Go program in worker mode): run on any machine Tyler controls. A worker claims a job, starts an agent in a container, gives it its tools, sends heartbeats, and passes its tool calls to the server.
 - **Test runners**: containers with no outside network, on the server side. The deciding run never happens inside a worker.
 - **TUI**: a client of the server, so closing it does not stop the run.
@@ -361,11 +382,11 @@ The worker program offers the tools over MCP. Each role gets only its own:
 
 | Role | Tools |
 |---|---|
-| All | `get_piece`, `search_accepted`, `get_accepted`, `report_accepted` |
-| Architect | `submit_plan`, `submit_split`, `request_cleanup` |
+| All | `get_piece`, `search_accepted`, `get_accepted`, `report_accepted`, `dispute` |
+| Architect | `submit_proposal`, `submit_plan`, `submit_split`, `request_cleanup`, `pass_review` |
 | QA | `submit_tests` |
 | Breaker | `submit_wrong_answers`, `submit_fake` |
-| Impl | `run_examples`, `submit_result`, `need_piece`, `dispute` |
+| Impl | `run_examples`, `submit_result`, `need_piece` |
 | Auditor | `submit_plan_review`, `submit_tests`, `get_solution`, `run_in_sandbox`, `submit_verdict`, `submit_ruling` |
 | Technical writer | `submit_description`, `report_mismatch` |
 
@@ -401,7 +422,7 @@ The same program runs locally or in Kubernetes. Only the surroundings differ, an
 | Public site | Off unless started | Its own pod behind an HTTPS ingress |
 
 - **One active server.** A database lock makes sure only one copy runs the state machine, even during a rolling update. State is in Postgres, so a restarted pod resumes the run.
-- **Workers connect out to the server**, never the other way round, so a machine at home can work for a server in a cluster. Each has its own token, can be limited to certain projects, and can be cancelled in the TUI. Where there is more than one worker, the machine that built a piece does not audit it.
+- **Workers connect out to the server**, never the other way round, so a machine at home can work for a server in a cluster. Each has its own token, can be limited to certain projects, and can be cancelled in the TUI. They speak HTTP and JSON; a worker says which models it can run, and the server picks. If another live worker could do the audit, the machine that built a piece does not audit it.
 - **Subscription logins do not go into the cluster.** Workers using Claude Code or agy subscriptions run on the machines that hold those logins. Workers in the cluster use API keys, such as OpenRouter, from Secrets.
 - **`balto doctor`** checks the database, containers, disk, keys, workers and every configured model, and says how to fix what it finds. It also proves that test runners really have no outside network; if they do, no work runs.
 - **`balto backup`** saves the database, file store and git clone together. After a restore, old job tokens are refused, and trunk commits the database does not know are treated as outside commits.
@@ -534,7 +555,9 @@ Every state transition is tested with scripted fake agents, at no model cost. Ca
 - expired leases, late output from a worker presumed dead, hung agents and tests, and a piece that kills its worker
 - a challenge that is confirmed, one that is not, and a second doubt arriving during a recheck
 - a challenge arriving while a dependent piece is in each working state
-- a recheck that reaches the run's goal through several levels
+- a recheck that reaches the run's goal through several levels, one that stops early, and one where the random sample finds a fault beyond the stopping point
+- long random sequences of results, reports and lost workers, checking after each step that nothing accepted rests on anything unaccepted
+- agents that always fail, which must reach "Needs you" in a limited number of steps
 - dependency loops formed while building, and a parent broken down again
 - two pieces changing the same file, an interface change, and an outside commit that breaks an accepted piece
 - tool calls that are malformed, out of turn, over a word limit or outside the agent's role
@@ -546,7 +569,7 @@ Every state transition is tested with scripted fake agents, at no model cost. Ca
 
 ## 16. Build order
 
-1. **State machine and queue** with fake agents and plain commands. Includes projects, runs, splitting, dependencies, challenges, rechecks and the worker protocol.
+1. **State machine and queue** with fake agents and plain commands. Includes projects, runs, splitting, dependencies, challenges, rechecks and the worker protocol. Test runs, behaviour comparison and link finding are scripted too. Planted fakes, money limits and the merge queue wait for stage 2.
 2. **Real agents**: Claude Code and agy, with the code profile, build environments and the merge queue, on single pieces and then small trees. Includes a plain `watch` command showing live activity and the tree.
 3. **TUI**, locally and over SSH.
 4. **Web view**: the public site.
@@ -562,7 +585,8 @@ Workers on strangers' machines, controlling the swarm from the web, and training
 - **A wrong top-level spec** makes the whole swarm accurately solve the wrong problem. Hence the one approval at the start, and judging the goal against Tyler's original words.
 - **Shared blind spots**: if all models misread a requirement the same way, every role can agree and be wrong.
 - **Cost per piece** is high: eight agent runs even when nothing fails (design, plan review, QA, breaker, impl, audit, description, description check). Pieces that are too small are wasteful.
-- **Full rechecks can be very large.** A fault in something everything uses means auditing everything again. If faults are found faster than rechecks finish, the backlog grows and new work slows to a stop. This is accepted, because accuracy comes first. The Health screen shows whether the backlog is growing.
+- **Rechecks can still be large.** A fault that really changes how something widely used behaves means auditing most of what uses it. If faults are found faster than rechecks finish, new work slows to a stop, because accuracy comes first. The Health screen shows whether the backlog is growing.
+- **Stopping early is a judgement, not a proof.** Comparing behaviour can miss a difference. Random full rechecks beyond the stopping point measure how often.
 - **The goal is downstream of every piece**, so it can stay accepted only once challenges become rare.
 - **Cheap impl models are a bet.** More attempts also mean more chances to pass by luck, which puts more weight on QA and the auditor.
 - **Link finders miss things**, such as calls by name or through configuration. Running the whole test suite after a revocation catches some of these, not all.
