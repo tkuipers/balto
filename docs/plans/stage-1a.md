@@ -1,6 +1,6 @@
 # Stage 1a: one piece, start to finish
 
-Status: waiting for Tyler's approval. No code yet.
+Status: built. Approved by Tyler on 2026-12-16.
 
 ## What you get
 

@@ -1,0 +1,6 @@
+{
+  "rules": [
+    { "duty": "build", "try": 1, "do": "bad" },
+    { "duty": "build", "try": 2, "do": "flaky" }
+  ]
+}

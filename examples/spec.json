@@ -1,0 +1,9 @@
+{
+  "title": "Roman numerals",
+  "requirements": [
+    { "text": "converts the basic numerals: 1=I 5=V 10=X 50=L" },
+    { "text": "uses subtraction where the rules call for it: 4=IV 9=IX 40=XL" },
+    { "text": "is easy to read", "judged": true }
+  ],
+  "out_of_scope": "Numbers above 50."
+}

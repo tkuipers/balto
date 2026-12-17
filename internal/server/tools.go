@@ -1,0 +1,770 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+
+	"balto/internal/engine"
+	m "balto/internal/machine"
+	"balto/internal/toy"
+)
+
+// Answer is what every tool call returns.
+type Answer struct {
+	OK     bool            `json:"ok"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  *Error          `json:"error,omitempty"`
+}
+
+// toolsFor lists what each duty may call.
+var toolsFor = map[m.Duty][]string{
+	m.Design:           {"get_piece", "submit_plan"},
+	m.PlanReview:       {"get_piece", "submit_plan_review"},
+	m.Tests:            {"get_piece", "submit_tests"},
+	m.WrongAnswers:     {"get_piece", "submit_wrong_answers"},
+	m.Build:            {"get_piece", "run_examples", "submit_result"},
+	m.Audit:            {"get_piece", "submit_tests", "get_solution", "submit_verdict"},
+	m.Judge:            {"get_piece", "get_solution", "submit_verdict"},
+	m.Describe:         {"get_piece", "submit_description", "report_mismatch"},
+	m.CheckDescription: {"get_piece", "get_solution", "submit_verdict"},
+}
+
+// later lists the tools of the design that do not exist yet.
+var later = []string{"search_accepted", "get_accepted", "report_accepted", "dispute", "submit_proposal", "submit_split",
+	"request_cleanup", "pass_review", "submit_fake", "need_piece", "run_in_sandbox", "submit_ruling"}
+
+// Word limits (starting values).
+const (
+	specWords        = 400
+	planWords        = 600
+	summaryWords     = 30
+	descriptionWords = 250
+	objectionWords   = 150
+)
+
+func tooLong(what, text string, limit int) *Error {
+	if n := len(strings.Fields(text)); n > limit {
+		return refuse("too_long", "%s is %d words; the limit is %d", what, n, limit)
+	}
+	return nil
+}
+
+func decode(args json.RawMessage, v any) *Error {
+	d := json.NewDecoder(bytes.NewReader(args))
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		return refuse("bad_arguments", "the arguments do not fit this tool: %v", err)
+	}
+	return nil
+}
+
+// call is one tool call, made while the piece is locked.
+type call struct {
+	s  *Server
+	tx pgx.Tx
+	p  *engine.Piece
+	a  *attempt
+}
+
+// Tool answers one tool call. The answer is stored in the transaction that makes
+// the change, so a repeated call id gets the same answer and changes nothing.
+func (s *Server) Tool(ctx context.Context, session, token, callID, tool string, args json.RawMessage) (Answer, error) {
+	if callID == "" {
+		return Answer{}, refuse("bad_request", "a tool call needs a call id")
+	}
+	var ans Answer
+	err := s.db.Tx(ctx, "tool "+tool, func(tx pgx.Tx) error {
+		ans = Answer{}
+		a, err := s.authorize(ctx, tx, session, token)
+		if err != nil {
+			return err
+		}
+		p, err := engine.Lock(ctx, tx, a.Piece, false)
+		if err != nil {
+			return err
+		}
+		if a, err = loadAttempt(ctx, tx, "id", a.ID); err != nil {
+			return err
+		}
+		if a.Outcome != nil && *a.Outcome != "done" {
+			return refuse(CodeRevoked, "this job was taken away")
+		}
+		var stored []byte
+		err = tx.QueryRow(ctx, "select answer from tool_calls where attempt_id = $1 and call_id = $2", a.ID, callID).Scan(&stored)
+		if err == nil {
+			return json.Unmarshal(stored, &ans)
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if a.Outcome != nil {
+			return refuse(CodeRevoked, "this job is finished")
+		}
+
+		var result any
+		err = pgx.BeginFunc(ctx, tx, func(sub pgx.Tx) (err error) {
+			result, err = (&call{s, sub, p, a}).run(ctx, tool, args)
+			return err
+		})
+		var refused *Error
+		if errors.As(err, &refused) {
+			ans.Error = refused
+		} else if err != nil {
+			return err
+		} else {
+			ans.OK = true
+			if ans.Result, err = json.Marshal(result); err != nil {
+				return err
+			}
+		}
+		b, err := json.Marshal(ans)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, "insert into tool_calls values ($1, $2, $3, $4, $5)", a.ID, callID, tool, b, s.now())
+		return err
+	})
+	return ans, err
+}
+
+func (c *call) run(ctx context.Context, tool string, args json.RawMessage) (any, error) {
+	if !slices.Contains(toolsFor[c.a.Key.Duty], tool) {
+		if slices.Contains(later, tool) {
+			return nil, refuse("not_available_yet", "%s does not exist yet", tool)
+		}
+		return nil, refuse("not_allowed", "a %s job cannot call %s", c.a.Key.Duty, tool)
+	}
+	if len(args) == 0 {
+		args = json.RawMessage("{}")
+	}
+	switch tool {
+	case "get_piece":
+		return c.getPiece(ctx)
+	case "get_solution":
+		return c.getSolution(ctx)
+	case "run_examples":
+		return c.runExamples(ctx, args)
+	case "submit_plan":
+		return c.submitPlan(ctx, args)
+	case "submit_plan_review":
+		return c.submitVerdict(ctx, args)
+	case "submit_tests":
+		return c.submitTests(ctx, args)
+	case "submit_wrong_answers":
+		return c.submitWrongAnswers(ctx, args)
+	case "submit_result":
+		return c.submitResult(ctx, args)
+	case "submit_verdict":
+		return c.submitVerdict(ctx, args)
+	case "submit_description":
+		return c.submitDescription(ctx, args)
+	case "report_mismatch":
+		return c.reportMismatch(ctx, args)
+	}
+	return nil, fmt.Errorf("tool %s has no code", tool)
+}
+
+func (c *call) apply(ctx context.Context, kind m.Kind, artifact int64, reason string) error {
+	return engine.Apply(ctx, c.tx, c.p, engine.Change{Event: m.Event{Kind: kind, Job: c.a.Key}, Artifact: artifact,
+		Attempt: c.a.ID, Reason: reason}, c.s.now())
+}
+
+type none struct{}
+
+// What agents see.
+
+type Requirement struct {
+	Number int    `json:"number"`
+	Text   string `json:"text"`
+	Judged bool   `json:"judged,omitempty"`
+}
+
+type Spec struct {
+	Title        string        `json:"title"`
+	Requirements []Requirement `json:"requirements"`
+	OutOfScope   string        `json:"out_of_scope,omitempty"`
+}
+
+type Plan struct {
+	Interface   string `json:"interface"`
+	Approach    string `json:"approach"`
+	Constraints string `json:"constraints"`
+}
+
+type TestCase struct {
+	ID          int64           `json:"id,omitempty"`
+	Kind        string          `json:"kind,omitempty"`
+	Requirement int             `json:"requirement"`
+	Body        json.RawMessage `json:"body"`
+}
+
+type Objection struct {
+	ID   int64  `json:"id"`
+	Text string `json:"text"`
+}
+
+type Description struct {
+	Summary string `json:"summary"`
+	Body    string `json:"body"`
+}
+
+type TestCount struct {
+	Requirement int `json:"requirement"`
+	Passed      int `json:"tests_passed"`
+}
+
+type PieceView struct {
+	Spec        Spec            `json:"spec"`
+	Guidance    string          `json:"guidance,omitempty"`
+	Judge       int             `json:"judge_requirement,omitempty"`
+	Interface   string          `json:"interface,omitempty"`
+	Plan        *Plan           `json:"plan,omitempty"`
+	Examples    []TestCase      `json:"examples,omitempty"`
+	Solution    json.RawMessage `json:"solution,omitempty"`
+	TestCounts  []TestCount     `json:"test_counts,omitempty"`
+	Description *Description    `json:"description,omitempty"`
+	Failures    []string        `json:"earlier_failures,omitempty"`
+}
+
+func (s *Server) spec(ctx context.Context, tx pgx.Tx, id int64) (sp Spec, err error) {
+	if err = tx.QueryRow(ctx, "select title, out_of_scope from specs where id = $1", id).Scan(&sp.Title, &sp.OutOfScope); err != nil {
+		return
+	}
+	rows, err := tx.Query(ctx, "select number, text, judged from requirements where spec_id = $1 order by number", id)
+	if err != nil {
+		return
+	}
+	sp.Requirements, err = pgx.CollectRows(rows, pgx.RowToStructByPos[Requirement])
+	return
+}
+
+func (c *call) getPiece(ctx context.Context) (v PieceView, err error) {
+	if v.Spec, err = c.s.spec(ctx, c.tx, c.p.SpecID); err != nil {
+		return
+	}
+	var plan Plan
+	if c.p.PlanID != nil {
+		if err = c.tx.QueryRow(ctx, "select interface, approach, constraints from plans where id = $1", c.p.PlanID).
+			Scan(&plan.Interface, &plan.Approach, &plan.Constraints); err != nil {
+			return
+		}
+	}
+	duty := c.a.Key.Duty
+	switch duty {
+	case m.Design, m.Tests, m.Build:
+		v.Guidance = c.p.Guidance
+	}
+	switch duty {
+	case m.PlanReview:
+		v.Plan = &plan
+	case m.Tests, m.WrongAnswers, m.Audit:
+		v.Interface = plan.Interface
+	case m.Judge:
+		v.Interface, v.Judge = plan.Interface, m.JudgeRequirement(c.a.Key.Slot)
+	case m.Build:
+		v.Plan = &plan
+		if v.Examples, err = c.examples(ctx); err != nil {
+			return
+		}
+		// The last attempt, so that impl can mend it instead of starting over.
+		err = c.tx.QueryRow(ctx, "select solution from results where piece_id = $1 order by id desc limit 1", c.p.ID).Scan(&v.Solution)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return
+		}
+	case m.Describe, m.CheckDescription:
+		v.Interface = plan.Interface
+		if err = c.tx.QueryRow(ctx, "select solution from results where id = $1", c.p.ResultID).Scan(&v.Solution); err != nil {
+			return
+		}
+		var rows pgx.Rows
+		if rows, err = c.tx.Query(ctx, "select requirement, count(*) from ("+engine.ActiveTests+") t group by 1 order by 1", c.p.ID); err != nil {
+			return
+		}
+		if v.TestCounts, err = pgx.CollectRows(rows, pgx.RowToStructByPos[TestCount]); err != nil {
+			return
+		}
+		if duty == m.CheckDescription {
+			v.Description = &Description{}
+			if err = c.tx.QueryRow(ctx, "select summary, body from descriptions where id = $1", c.p.DescID).
+				Scan(&v.Description.Summary, &v.Description.Body); err != nil {
+				return
+			}
+		}
+	}
+	// A maker sees why its own role's earlier work was sent back, and nobody else's.
+	if _, checks := m.MakerOf(duty); !checks {
+		var rows pgx.Rows
+		if rows, err = c.tx.Query(ctx, `select reason from transitions where piece_id = $1 and charged = $2 and reason <> '' order by id`,
+			c.p.ID, duty.Role()); err != nil {
+			return
+		}
+		v.Failures, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		return
+	}
+	return v, nil
+}
+
+// examples returns QA's example tests, including those of a QA job that has not finished yet.
+func (c *call) examples(ctx context.Context) ([]TestCase, error) {
+	rows, err := c.tx.Query(ctx, `select t.id, t.kind, t.requirement, t.body from tests t join pieces p on p.id = t.piece_id
+		where p.id = $1 and t.kind = 'example' and t.attempt_id = coalesce(p.tests_attempt,
+			(select id from attempts where piece_id = p.id and duty = 'tests' and ended_at is null)) order by t.id`, c.p.ID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[TestCase])
+}
+
+type SolutionView struct {
+	Plan       Plan            `json:"plan"`
+	Solution   json.RawMessage `json:"solution"`
+	Tests      []TestCase      `json:"tests"`
+	Objections []Objection     `json:"open_objections"`
+}
+
+func (c *call) getSolution(ctx context.Context) (v SolutionView, err error) {
+	if c.a.Key.Duty == m.Audit && !c.a.BlindLocked {
+		return v, refuse("blind_tests_first", "submit your blind tests first; they are locked before you see the solution")
+	}
+	if err = c.tx.QueryRow(ctx, `select l.interface, l.approach, l.constraints, r.solution from plans l, results r where l.id = $1 and r.id = $2`,
+		c.p.PlanID, c.p.ResultID).Scan(&v.Plan.Interface, &v.Plan.Approach, &v.Plan.Constraints, &v.Solution); err != nil {
+		return
+	}
+	rows, err := c.tx.Query(ctx, "select id, kind, requirement, body from ("+engine.ActiveTests+") t order by id", c.p.ID)
+	if err != nil {
+		return
+	}
+	if v.Tests, err = pgx.CollectRows(rows, pgx.RowToStructByPos[TestCase]); err != nil {
+		return
+	}
+	v.Objections, err = c.openObjections(ctx)
+	return
+}
+
+func (c *call) openObjections(ctx context.Context) ([]Objection, error) {
+	rows, err := c.tx.Query(ctx, "select id, body from objections where piece_id = $1 and closed_by is null order by id", c.p.ID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Objection])
+}
+
+type ExampleResult struct {
+	TestCase
+	Passed  bool   `json:"passed"`
+	Failure string `json:"failure,omitempty"`
+	Got     string `json:"got"`
+}
+
+// runExamples runs toy work while the piece is locked, which is fine because it
+// takes no time. Real work in stage 2 must not.
+func (c *call) runExamples(ctx context.Context, args json.RawMessage) (any, error) {
+	var in struct {
+		Solution json.RawMessage `json:"solution"`
+	}
+	if e := decode(args, &in); e != nil {
+		return nil, e
+	}
+	sol, err := toy.ParseSolution(in.Solution)
+	if err != nil {
+		return nil, refuse("bad_arguments", "%v", err)
+	}
+	tests, err := c.examples(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := []ExampleResult{}
+	for _, t := range tests {
+		body, err := toy.ParseTest(t.Body)
+		if err != nil {
+			return nil, err
+		}
+		f, got := toy.Run(sol, body, 0)
+		out = append(out, ExampleResult{t, f == "", f, got})
+	}
+	return map[string]any{"examples": out}, nil
+}
+
+func (c *call) submitPlan(ctx context.Context, args json.RawMessage) (any, error) {
+	var in Plan
+	if e := decode(args, &in); e != nil {
+		return nil, e
+	}
+	if in.Interface == "" || in.Approach == "" {
+		return nil, refuse("bad_arguments", "a plan needs an interface and an approach")
+	}
+	if e := tooLong("the plan", in.Interface+" "+in.Approach+" "+in.Constraints, planWords); e != nil {
+		return nil, e
+	}
+	var id int64
+	if err := c.tx.QueryRow(ctx, "insert into plans (piece_id, attempt_id, interface, approach, constraints) values ($1, $2, $3, $4, $5) returning id",
+		c.p.ID, c.a.ID, in.Interface, in.Approach, in.Constraints).Scan(&id); err != nil {
+		return nil, err
+	}
+	return none{}, c.apply(ctx, m.PlanSubmitted, id, "")
+}
+
+// tested returns the numbers of the requirements that code can test, and of all of them.
+func (c *call) tested(ctx context.Context) (tested, all []int, err error) {
+	sp, err := c.s.spec(ctx, c.tx, c.p.SpecID)
+	for _, r := range sp.Requirements {
+		all = append(all, r.Number)
+		if !r.Judged {
+			tested = append(tested, r.Number)
+		}
+	}
+	return
+}
+
+func (c *call) submitTests(ctx context.Context, args json.RawMessage) (any, error) {
+	var in struct {
+		Tests []TestCase `json:"tests"`
+		Done  bool       `json:"done"` // QA only: no more tests will follow
+	}
+	if e := decode(args, &in); e != nil {
+		return nil, e
+	}
+	tested, _, err := c.tested(ctx)
+	if err != nil {
+		return nil, err
+	}
+	audit := c.a.Key.Duty == m.Audit
+	allowed, kind := []string{"example", "hidden"}, ""
+	if audit {
+		if in.Done {
+			return nil, refuse("bad_arguments", "done is for QA; an audit ends with submit_verdict")
+		}
+		allowed, kind = []string{""}, "targeted"
+		if !c.a.BlindLocked {
+			kind = "blind"
+		}
+	}
+	covered := map[int]bool{}
+	for i, t := range in.Tests {
+		if t.ID != 0 || !slices.Contains(allowed, t.Kind) {
+			return nil, refuse("bad_arguments", "test %d: leave out the id, and use only these kinds: %q", i+1, allowed)
+		}
+		if !slices.Contains(tested, t.Requirement) {
+			return nil, refuse("bad_arguments", "test %d: there is no tested requirement %d", i+1, t.Requirement)
+		}
+		if _, err := toy.ParseTest(t.Body); err != nil {
+			return nil, refuse("bad_arguments", "test %d: %v", i+1, err)
+		}
+		covered[t.Requirement] = true
+	}
+	added := []int64{}
+	for _, t := range in.Tests {
+		if kind != "" {
+			t.Kind = kind
+		}
+		var result *int64
+		if audit {
+			result = c.p.ResultID
+		}
+		var id int64
+		if err := c.tx.QueryRow(ctx, "insert into tests (piece_id, attempt_id, kind, requirement, body, result_id) values ($1, $2, $3, $4, $5, $6) returning id",
+			c.p.ID, c.a.ID, t.Kind, t.Requirement, t.Body, result).Scan(&id); err != nil {
+			return nil, err
+		}
+		added = append(added, id)
+	}
+	if audit {
+		if kind == "blind" {
+			if r := missing(tested, covered); r != 0 {
+				return nil, refuse("not_covered", "the blind tests must cover every tested requirement; %d has none", r)
+			}
+			if _, err := c.tx.Exec(ctx, "update attempts set blind_locked = true where id = $1", c.a.ID); err != nil {
+				return nil, err
+			}
+		}
+		if len(added) > 0 {
+			if _, err := c.tx.Exec(ctx, `insert into test_runs (piece_id, purpose, result_id, attempt_id, tests_attempt, created_at)
+				values ($1, 'audit', $2, $3, $4, $5)`, c.p.ID, c.p.ResultID, c.a.ID, c.p.TestsAttempt, c.s.now()); err != nil {
+				return nil, err
+			}
+		}
+		return map[string]any{"tests": added}, nil
+	}
+	if !in.Done {
+		return map[string]any{"tests": added}, nil
+	}
+	rows, err := c.tx.Query(ctx, "select distinct requirement from tests where attempt_id = $1", c.a.ID)
+	if err != nil {
+		return nil, err
+	}
+	mine, err := pgx.CollectRows(rows, pgx.RowTo[int])
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range mine {
+		covered[r] = true
+	}
+	if r := missing(tested, covered); r != 0 {
+		return nil, refuse("not_covered", "requirement %d has no test", r)
+	}
+	return map[string]any{"tests": added}, c.apply(ctx, m.TestsSubmitted, 0, "")
+}
+
+func missing(want []int, have map[int]bool) int {
+	for _, r := range want {
+		if !have[r] {
+			return r
+		}
+	}
+	return 0
+}
+
+func (c *call) submitWrongAnswers(ctx context.Context, args json.RawMessage) (any, error) {
+	var in struct {
+		Answers []struct {
+			Requirement int             `json:"requirement"`
+			Solution    json.RawMessage `json:"solution"`
+		} `json:"answers"`
+	}
+	if e := decode(args, &in); e != nil {
+		return nil, e
+	}
+	tested, _, err := c.tested(ctx)
+	if err != nil {
+		return nil, err
+	}
+	covered := map[int]bool{}
+	for i, a := range in.Answers {
+		if !slices.Contains(tested, a.Requirement) {
+			return nil, refuse("bad_arguments", "answer %d: there is no tested requirement %d", i+1, a.Requirement)
+		}
+		sol, err := toy.ParseSolution(a.Solution)
+		if err != nil {
+			return nil, refuse("bad_arguments", "answer %d: %v", i+1, err)
+		}
+		if !sol.Steady() {
+			return nil, refuse("bad_arguments", "answer %d: a wrong answer must always behave the same way", i+1)
+		}
+		covered[a.Requirement] = true
+		if _, err := c.tx.Exec(ctx, "insert into wrong_answers (piece_id, attempt_id, requirement, solution) values ($1, $2, $3, $4)",
+			c.p.ID, c.a.ID, a.Requirement, a.Solution); err != nil {
+			return nil, err
+		}
+	}
+	if r := missing(tested, covered); r != 0 {
+		return nil, refuse("not_covered", "requirement %d has no wrong answer", r)
+	}
+	return none{}, c.apply(ctx, m.WrongSubmitted, 0, "")
+}
+
+func (c *call) submitResult(ctx context.Context, args json.RawMessage) (any, error) {
+	var in struct {
+		Solution json.RawMessage `json:"solution"`
+	}
+	if e := decode(args, &in); e != nil {
+		return nil, e
+	}
+	if _, err := toy.ParseSolution(in.Solution); err != nil {
+		return nil, refuse("bad_arguments", "%v", err)
+	}
+	var id int64
+	if err := c.tx.QueryRow(ctx, "insert into results (piece_id, attempt_id, solution, created_at) values ($1, $2, $3, $4) returning id",
+		c.p.ID, c.a.ID, in.Solution, c.s.now()).Scan(&id); err != nil {
+		return nil, err
+	}
+	return none{}, c.apply(ctx, m.ResultSubmitted, id, "")
+}
+
+func (c *call) submitDescription(ctx context.Context, args json.RawMessage) (any, error) {
+	var in Description
+	if e := decode(args, &in); e != nil {
+		return nil, e
+	}
+	if strings.TrimSpace(in.Summary) == "" || strings.TrimSpace(in.Body) == "" {
+		return nil, refuse("bad_arguments", "a description needs a summary and a body")
+	}
+	if e := tooLong("the summary", in.Summary, summaryWords); e != nil {
+		return nil, e
+	}
+	if e := tooLong("the description", in.Body, descriptionWords); e != nil {
+		return nil, e
+	}
+	var id int64
+	if err := c.tx.QueryRow(ctx, "insert into descriptions (piece_id, result_id, attempt_id, summary, body) values ($1, $2, $3, $4, $5) returning id",
+		c.p.ID, c.p.ResultID, c.a.ID, in.Summary, in.Body).Scan(&id); err != nil {
+		return nil, err
+	}
+	return none{}, c.apply(ctx, m.DescSubmitted, id, "")
+}
+
+func (c *call) reportMismatch(ctx context.Context, args json.RawMessage) (any, error) {
+	var in struct {
+		Reason string `json:"reason"`
+	}
+	if e := decode(args, &in); e != nil {
+		return nil, e
+	}
+	if strings.TrimSpace(in.Reason) == "" {
+		return nil, refuse("bad_arguments", "say what does not match")
+	}
+	if e := tooLong("the reason", in.Reason, objectionWords); e != nil {
+		return nil, e
+	}
+	return none{}, c.apply(ctx, m.MismatchReported, 0, "the technical writer found that the solution's own words are wrong: "+in.Reason)
+}
+
+// Evidence names what proves one requirement.
+type Evidence struct {
+	Requirement int     `json:"requirement"`
+	Tests       []int64 `json:"tests,omitempty"`
+	Judgement   string  `json:"judgement,omitempty"`
+}
+
+type Closing struct {
+	Objection int64  `json:"objection"`
+	Evidence  string `json:"evidence"`
+}
+
+type Verdict struct {
+	Pass       bool       `json:"pass"`
+	Reason     string     `json:"reason,omitempty"`
+	Evidence   []Evidence `json:"evidence,omitempty"`
+	Objections []string   `json:"objections,omitempty"`
+	Closes     []Closing  `json:"closes,omitempty"`
+}
+
+// submitVerdict takes the verdict of every checking duty.
+func (c *call) submitVerdict(ctx context.Context, args json.RawMessage) (any, error) {
+	var in Verdict
+	if e := decode(args, &in); e != nil {
+		return nil, e
+	}
+	duty := c.a.Key.Duty
+	if duty != m.Audit && len(in.Evidence)+len(in.Objections)+len(in.Closes) > 0 {
+		return nil, refuse("bad_arguments", "only an audit gives evidence and objections")
+	}
+	if (!in.Pass || duty == m.Judge) && strings.TrimSpace(in.Reason) == "" {
+		return nil, refuse("bad_arguments", "give the reason for this verdict")
+	}
+	if e := tooLong("the reason", in.Reason, objectionWords); e != nil {
+		return nil, e
+	}
+	if duty == m.Audit {
+		if err := c.checkAudit(ctx, in); err != nil {
+			return nil, err
+		}
+	}
+	var plan, result, desc *int64
+	var yes, no m.Kind
+	switch duty {
+	case m.PlanReview:
+		plan, yes, no = c.p.PlanID, m.PlanApproved, m.PlanRejected
+	case m.Audit:
+		result, yes, no = c.p.ResultID, m.AuditPassed, m.AuditFailed
+	case m.Judge:
+		result, yes, no = c.p.ResultID, m.JudgePassed, m.JudgeFailed
+		in.Reason = fmt.Sprintf("requirement %d: %s", m.JudgeRequirement(c.a.Key.Slot), in.Reason)
+	case m.CheckDescription:
+		desc, yes, no = c.p.DescID, m.DescApproved, m.DescRejected
+	}
+	evidence := in.Evidence
+	if evidence == nil {
+		evidence = []Evidence{}
+	}
+	if _, err := c.tx.Exec(ctx, `insert into verdicts (piece_id, attempt_id, duty, slot, passed, plan_id, result_id, description_id, evidence, reason, independence)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`, c.p.ID, c.a.ID, duty, c.a.Key.Slot, in.Pass, plan, result, desc,
+		evidence, in.Reason, c.a.Independence); err != nil {
+		return nil, err
+	}
+	for _, o := range in.Objections {
+		if _, err := c.tx.Exec(ctx, "insert into objections (piece_id, raised_by, body) values ($1, $2, $3)", c.p.ID, c.a.ID, o); err != nil {
+			return nil, err
+		}
+	}
+	for _, o := range in.Closes {
+		if _, err := c.tx.Exec(ctx, "update objections set closed_by = $2, evidence = $3 where id = $1", o.Objection, c.a.ID, o.Evidence); err != nil {
+			return nil, err
+		}
+	}
+	if in.Pass {
+		return none{}, c.apply(ctx, yes, 0, in.Reason)
+	}
+	return none{}, c.apply(ctx, no, 0, strings.Join(append([]string{in.Reason}, in.Objections...), "; "))
+}
+
+// checkAudit refuses a verdict that does not prove what it claims.
+func (c *call) checkAudit(ctx context.Context, in Verdict) error {
+	if !c.a.BlindLocked {
+		return refuse("blind_tests_first", "submit your blind tests first")
+	}
+	var open bool
+	if err := c.tx.QueryRow(ctx, "select exists (select from test_runs where piece_id = $1 and purpose = 'audit' and status in ('queued', 'running'))",
+		c.p.ID).Scan(&open); err != nil {
+		return err
+	}
+	if open {
+		return refuse("tests_running", "your tests are still running; try again shortly")
+	}
+	for _, o := range in.Objections {
+		if strings.TrimSpace(o) == "" {
+			return refuse("bad_arguments", "an objection cannot be empty")
+		}
+		if e := tooLong("an objection", o, objectionWords); e != nil {
+			return e
+		}
+	}
+	waiting, err := c.openObjections(ctx)
+	if err != nil {
+		return err
+	}
+	for _, cl := range in.Closes {
+		i := slices.IndexFunc(waiting, func(o Objection) bool { return o.ID == cl.Objection })
+		if i < 0 {
+			return refuse("bad_arguments", "there is no open objection %d", cl.Objection)
+		}
+		if strings.TrimSpace(cl.Evidence) == "" {
+			return refuse("bad_arguments", "closing objection %d needs evidence", cl.Objection)
+		}
+		waiting = slices.Delete(waiting, i, i+1)
+	}
+	if !in.Pass {
+		return nil
+	}
+	if len(in.Objections) > 0 {
+		return refuse("bad_arguments", "a result cannot pass with a new objection")
+	}
+	if len(waiting) > 0 {
+		return refuse("objection_open", "objection %d is still open; close it with evidence or fail the result", waiting[0].ID)
+	}
+	tested, all, err := c.tested(ctx)
+	if err != nil {
+		return err
+	}
+	covered := map[int]bool{}
+	for _, e := range in.Evidence {
+		if !slices.Contains(all, e.Requirement) {
+			return refuse("bad_arguments", "there is no requirement %d", e.Requirement)
+		}
+		if !slices.Contains(tested, e.Requirement) {
+			covered[e.Requirement] = strings.TrimSpace(e.Judgement) != ""
+			continue
+		}
+		for _, id := range e.Tests {
+			var good bool
+			if err := c.tx.QueryRow(ctx, "select exists (select from ("+engine.ActiveTests+`) t join test_results o on o.test_id = t.id and o.passed
+				join test_runs r on r.id = o.run_id and r.result_id = $2 where t.id = $3 and t.requirement = $4)`,
+				c.p.ID, c.p.ResultID, id, e.Requirement).Scan(&good); err != nil {
+				return err
+			}
+			if !good {
+				return refuse("bad_evidence", "test %d does not prove requirement %d: it must be a usable test of that requirement that passed on this result", id, e.Requirement)
+			}
+			covered[e.Requirement] = true
+		}
+	}
+	if r := missing(all, covered); r != 0 {
+		return refuse("not_covered", "the verdict gives no evidence for requirement %d", r)
+	}
+	return nil
+}

@@ -1,0 +1,319 @@
+// Package engine applies the state machine's decisions to the database.
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	m "balto/internal/machine"
+)
+
+// ErrNotFound means the piece does not exist.
+var ErrNotFound = errors.New("not found")
+
+// Delays before work that was interrupted is offered again (starting values).
+var (
+	FirstDelay = 5 * time.Second
+	MaxDelay   = 10 * time.Minute
+)
+
+type Piece struct {
+	ID, RunID, ProjectID, SpecID int64
+	RunStatus, Guidance          string
+	Snap                         m.Snapshot
+	PlanID, TestsAttempt         *int64
+	WrongAttempt, ResultID       *int64
+	DescID                       *int64
+}
+
+// Lock locks a piece for a change and loads it. whole also locks its project
+// and run against every other change; accepting work needs that. Locks are
+// always taken in the order project, run, piece, job.
+func Lock(ctx context.Context, tx pgx.Tx, id int64, whole bool) (*Piece, error) {
+	p := &Piece{ID: id}
+	err := tx.QueryRow(ctx, `select r.id, r.project_id from pieces p join runs r on r.id = p.run_id where p.id = $1`, id).
+		Scan(&p.RunID, &p.ProjectID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	} else if err != nil {
+		return nil, err
+	}
+	strength := "share"
+	if whole {
+		strength = "no key update"
+		if _, err := tx.Exec(ctx, "select 1 from projects where id = $1 for no key update", p.ProjectID); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.QueryRow(ctx, "select status from runs where id = $1 for "+strength, p.RunID).Scan(&p.RunStatus); err != nil {
+		return nil, err
+	}
+	s := &p.Snap
+	if err := tx.QueryRow(ctx, `select state, left_state, guidance, failed, lost, plan_id, plan_ok, tests_attempt,
+			wrong_attempt, result_id, audit_ok, judges_ok, description_id
+		from pieces where id = $1 for no key update`, id).
+		Scan(&s.State, &s.Left, &p.Guidance, &s.Failed, &s.Lost, &p.PlanID, &s.Have.PlanOK, &p.TestsAttempt,
+			&p.WrongAttempt, &p.ResultID, &s.Have.AuditOK, &s.Have.JudgesOK, &p.DescID); err != nil {
+		return nil, err
+	}
+	s.Have.Plan, s.Have.Tests, s.Have.Wrong = p.PlanID != nil, p.TestsAttempt != nil, p.WrongAttempt != nil
+	s.Have.Result, s.Have.Desc = p.ResultID != nil, p.DescID != nil
+	if err := tx.QueryRow(ctx, `select s.id, coalesce((select array_agg(number order by number) from requirements
+			where spec_id = s.id and judged), '{}')
+		from specs s where piece_id = $1 order by version desc limit 1`, id).Scan(&p.SpecID, &s.Judged); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `select duty, slot from jobs where piece_id = $1 and status in ('ready', 'leased')
+		order by id for no key update`, id)
+	if err != nil {
+		return nil, err
+	}
+	s.Live, err = pgx.CollectRows(rows, pgx.RowToStructByPos[m.JobKey])
+	return p, err
+}
+
+// Change is an event together with what the database needs to record about it.
+type Change struct {
+	Event    m.Event
+	Artifact int64  // the row a submission created
+	Attempt  int64  // the attempt that caused it; 0 if the server did
+	Outcome  string // how the attempt ended, if not "done"
+	Reason   string // shown to the role that must put it right
+	Detail   string // shown only to the operator
+}
+
+// Apply is the only place where a piece's state changes. The caller holds the locks from Lock.
+func Apply(ctx context.Context, tx pgx.Tx, p *Piece, c Change, now time.Time) error {
+	if c.Event.Kind == m.LandingPassed {
+		problems, err := AcceptProblems(ctx, tx, p.ID)
+		if err != nil {
+			return err
+		}
+		if len(problems) > 0 {
+			c.Event.Kind = m.LandingRefused
+			c.Reason = "the final check failed: " + strings.Join(problems, "; ")
+			slog.Error("refused to accept a piece that reached the end", "piece", p.ID, "problems", problems)
+		}
+	}
+	from := p.Snap.State
+	d, err := m.Next(p.Snap, c.Event)
+	if err != nil {
+		return err
+	}
+	exec := func(sql string, args ...any) {
+		if err == nil {
+			_, err = tx.Exec(ctx, sql, args...)
+		}
+	}
+	end := func(j m.JobKey, status, outcome, reason string) {
+		exec(`update attempts set ended_at = $1, outcome = $2, reason = $3 where ended_at is null and job_id =
+			(select id from jobs where piece_id = $4 and duty = $5 and slot = $6 and status in ('ready', 'leased'))`,
+			now, outcome, reason, p.ID, j.Duty, j.Slot)
+		exec(`update jobs set status = $1 where piece_id = $2 and duty = $3 and slot = $4 and status in ('ready', 'leased')`,
+			status, p.ID, j.Duty, j.Slot)
+	}
+
+	if j := d.Ended; j != nil {
+		switch {
+		case c.Event.Kind == m.JobFailed || c.Event.Kind == m.JobLost:
+			end(*j, "failed", c.Outcome, c.Reason)
+		case c.Attempt == 0:
+			end(*j, "cancelled", "cancelled", c.Reason)
+		default:
+			end(*j, "done", "done", "")
+		}
+	}
+	if j := d.Requeue; j != nil && err == nil {
+		err = requeue(ctx, tx, p.ID, *j, c.Outcome, c.Reason, "", true, now)
+	}
+	for _, j := range d.Cancel {
+		end(j, "cancelled", "cancelled", "no longer needed")
+	}
+	for _, j := range d.Create {
+		exec("insert into jobs (piece_id, duty, slot, created_at, ready_at) values ($1, $2, $3, $4, $4)", p.ID, j.Duty, j.Slot, now)
+	}
+
+	a, h := d.After, d.After.Have
+	set := func(col **int64, have bool, kind m.Kind, id int64) {
+		if c.Event.Kind == kind {
+			*col = &id
+		}
+		if !have {
+			*col = nil
+		}
+	}
+	set(&p.PlanID, h.Plan, m.PlanSubmitted, c.Artifact)
+	set(&p.TestsAttempt, h.Tests, m.TestsSubmitted, c.Attempt)
+	set(&p.WrongAttempt, h.Wrong, m.WrongSubmitted, c.Attempt)
+	set(&p.ResultID, h.Result, m.ResultSubmitted, c.Artifact)
+	set(&p.DescID, h.Desc, m.DescSubmitted, c.Artifact)
+	if h.JudgesOK == nil {
+		h.JudgesOK = []int{}
+	}
+	exec(`update pieces set state = $2, left_state = $3, failed = $4, lost = $5, plan_id = $6, plan_ok = $7, tests_attempt = $8,
+			wrong_attempt = $9, result_id = $10, audit_ok = $11, judges_ok = $12, description_id = $13 where id = $1`,
+		p.ID, a.State, a.Left, a.Failed, a.Lost, p.PlanID, h.PlanOK, p.TestsAttempt,
+		p.WrongAttempt, p.ResultID, h.AuditOK, h.JudgesOK, p.DescID)
+	var by *int64
+	if c.Attempt != 0 {
+		by = &c.Attempt
+	}
+	exec(`insert into transitions (piece_id, at, event, from_state, to_state, charged, attempt_id, reason, detail)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, p.ID, now, c.Event.Kind, from, a.State, d.Charge, by, c.Reason, c.Detail)
+
+	if from != a.State {
+		exec(`update test_runs set status = 'cancelled', ended_at = $2 where piece_id = $1 and status in ('queued', 'running')`, p.ID, now)
+		if purpose := m.WantRun(a.State); purpose != "" {
+			exec(`insert into test_runs (piece_id, purpose, result_id, tests_attempt, created_at) values ($1, $2, $3, $4, $5)`,
+				p.ID, purpose, p.ResultID, p.TestsAttempt, now)
+		}
+	}
+	if a.State == m.Accepted {
+		if err == nil {
+			err = writeFacts(ctx, tx, p)
+		}
+		exec("update runs set status = 'finished', finished_at = $2 where id = $1", p.RunID, now)
+	}
+	p.Snap = a
+	return err
+}
+
+// requeue ends a job's attempt and offers the job again, later each time if delay is set.
+func requeue(ctx context.Context, tx pgx.Tx, piece int64, j m.JobKey, outcome, reason, avoid string, delay bool, now time.Time) error {
+	var job int64
+	if err := tx.QueryRow(ctx, `select id from jobs where piece_id = $1 and duty = $2 and slot = $3 and status in ('ready', 'leased')`,
+		piece, j.Duty, j.Slot).Scan(&job); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, "update attempts set ended_at = $2, outcome = $3, reason = $4 where job_id = $1 and ended_at is null",
+		job, now, outcome, reason); err != nil {
+		return err
+	}
+	ready := now
+	if delay {
+		var before int
+		if err := tx.QueryRow(ctx, "select count(*) from attempts where job_id = $1 and outcome in ('lost', 'outage')", job).Scan(&before); err != nil {
+			return err
+		}
+		ready = now.Add(min(FirstDelay<<min(max(before-1, 0), 20), MaxDelay))
+	}
+	_, err := tx.Exec(ctx, "update jobs set status = 'ready', ready_at = $2, avoid = $3 where id = $1", job, ready, avoid)
+	return err
+}
+
+// Release offers a job again without using an attempt. avoid names a model that should not get it next.
+func Release(ctx context.Context, tx pgx.Tx, p *Piece, j m.JobKey, outcome, reason, avoid string, delay bool, now time.Time) error {
+	return requeue(ctx, tx, p.ID, j, outcome, reason, avoid, delay, now)
+}
+
+// ActiveTests selects the tests that count for piece $1: QA's current ones, and
+// every auditor test that proved usable.
+const ActiveTests = `select t.* from tests t join pieces p on p.id = t.piece_id
+	where t.piece_id = $1 and (t.attempt_id = p.tests_attempt or t.valid)`
+
+// AcceptProblems reads the stored evidence for a piece afresh and lists what is
+// missing. It ignores the piece's state and flags, so that a mistake in the
+// state machine cannot get anything accepted.
+func AcceptProblems(ctx context.Context, tx pgx.Tx, piece int64) ([]string, error) {
+	checks := []struct{ problem, sql string }{
+		{"there is no current result", `select not exists (select from pieces p join results r on r.id = p.result_id and r.piece_id = p.id where p.id = $1)`},
+		{"the plan was not approved", `select not exists (select from pieces p join verdicts v on v.plan_id = p.plan_id and v.duty = 'plan_review' and v.passed where p.id = $1)`},
+		{"a requirement has no test", `select exists (select from requirements q where not q.judged
+			and q.spec_id = (select id from specs where piece_id = $1 order by version desc limit 1)
+			and not exists (select from (` + ActiveTests + `) t where t.requirement = q.number))`},
+		{"the tests were not tested against wrong answers", `select not exists (select from pieces p join test_runs r on r.piece_id = p.id
+			and r.purpose = 'testing' and r.status = 'passed' and r.result_id = p.result_id and r.tests_attempt = p.tests_attempt where p.id = $1)`},
+		{"a test has not passed on this result", `select exists (select from (` + ActiveTests + `) t where not exists (
+			select from test_results o join test_runs r on r.id = o.run_id join pieces p on p.id = r.piece_id
+			where o.test_id = t.id and o.passed and r.purpose = 'landing' and r.status = 'passed' and r.result_id = p.result_id))`},
+		{"a judged requirement lacks two passing judges", `select exists (select from requirements q where q.judged
+			and q.spec_id = (select id from specs where piece_id = $1 order by version desc limit 1)
+			and 2 > (select count(distinct v.slot) from verdicts v join pieces p on p.id = v.piece_id
+				where p.id = $1 and v.duty = 'judge' and v.passed and v.result_id = p.result_id and v.slot / 2 = q.number))`},
+		{"the audit did not pass on this result", `select not exists (select from pieces p join verdicts v on v.piece_id = p.id
+			and v.duty = 'audit' and v.passed and v.result_id = p.result_id where p.id = $1)`},
+		{"the description was not checked", `select not exists (select from pieces p join descriptions d on d.id = p.description_id and d.result_id = p.result_id
+			join verdicts v on v.description_id = d.id and v.duty = 'check_description' and v.passed where p.id = $1)`},
+		{"an objection is open", `select exists (select from objections where piece_id = $1 and closed_by is null)`},
+		{"the run was cancelled", `select r.status = 'cancelled' from runs r join pieces p on p.run_id = r.id where p.id = $1`},
+	}
+	var found []string
+	for _, c := range checks {
+		var bad bool
+		if err := tx.QueryRow(ctx, c.sql, piece).Scan(&bad); err != nil {
+			return nil, fmt.Errorf("checking whether %s: %w", c.problem, err)
+		}
+		if bad {
+			found = append(found, c.problem)
+		}
+	}
+	return found, nil
+}
+
+// Facts are what the server itself adds to a description.
+type Facts struct {
+	Interface    string        `json:"interface"`
+	Requirements []Requirement `json:"requirements"`
+	Independence []Check       `json:"independence"`
+	NotTested    []string      `json:"not_tested"`
+}
+
+type Requirement struct {
+	Number int    `json:"number"`
+	Text   string `json:"text"`
+	How    string `json:"how_checked"`
+}
+
+type Check struct {
+	Duty  string `json:"duty"`
+	Level int    `json:"level"`
+}
+
+func writeFacts(ctx context.Context, tx pgx.Tx, p *Piece) error {
+	var f Facts
+	if err := tx.QueryRow(ctx, "select interface from plans where id = $1", p.PlanID).Scan(&f.Interface); err != nil {
+		return err
+	}
+	rows, err := tx.Query(ctx, `select q.number, q.text, q.judged,
+			(select count(*) from (`+ActiveTests+`) t where t.requirement = q.number and t.kind in ('example', 'hidden')),
+			(select count(*) from (`+ActiveTests+`) t where t.requirement = q.number and t.kind in ('blind', 'targeted'))
+		from requirements q where q.spec_id = $2 order by q.number`, p.ID, p.SpecID)
+	if err != nil {
+		return err
+	}
+	var r Requirement
+	var judged bool
+	var qa, auditor int
+	if _, err := pgx.ForEachRow(rows, []any{&r.Number, &r.Text, &judged, &qa, &auditor}, func() error {
+		r.How = fmt.Sprintf("%d QA tests and %d auditor tests", qa, auditor)
+		if judged {
+			r.How = "judged by two auditors"
+			f.NotTested = append(f.NotTested, fmt.Sprintf("requirement %d was judged, not tested", r.Number))
+		}
+		f.Requirements = append(f.Requirements, r)
+		return nil
+	}); err != nil {
+		return err
+	}
+	rows, err = tx.Query(ctx, `select duty, independence from verdicts where piece_id = $1 and passed
+		and (plan_id = $2 or result_id = $3 or description_id = $4) order by id`, p.ID, p.PlanID, p.ResultID, p.DescID)
+	if err != nil {
+		return err
+	}
+	if f.Independence, err = pgx.CollectRows(rows, pgx.RowToStructByPos[Check]); err != nil {
+		return err
+	}
+	b, err := json.Marshal(f)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, "update descriptions set facts = $2 where id = $1", p.DescID, b)
+	return err
+}

@@ -1,0 +1,89 @@
+// Package toy is the stage 1 kind of work. A solution is a table of inputs and
+// outputs, and a test is one input with the output it should give. Three
+// outputs are special: "crash", "slow", and "flaky:x", which gives x only once.
+package toy
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+type Solution struct {
+	Table map[string]string `json:"table"`
+}
+
+type Test struct {
+	Input    string `json:"input"`
+	Expected string `json:"expected"`
+}
+
+// Random is an expected output that only half of a test's repeats accept. It
+// stands for a badly written test.
+const Random = "random"
+
+// Failure kinds, which are all that impl may learn about a hidden test.
+const (
+	Wrong = "wrong answer"
+	Crash = "crash"
+	Slow  = "too slow"
+)
+
+// Empty is the answer that does nothing.
+var Empty = Solution{}
+
+func strict(raw []byte, v any) error {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	return d.Decode(v)
+}
+
+func ParseSolution(raw []byte) (s Solution, err error) {
+	if err = strict(raw, &s); err == nil && s.Table == nil {
+		err = fmt.Errorf("a solution needs a table")
+	}
+	return
+}
+
+func ParseTest(raw []byte) (t Test, err error) {
+	if err = strict(raw, &t); err == nil && (t.Input == "" || t.Expected == "") {
+		err = fmt.Errorf("a test needs an input and an expected output")
+	}
+	return
+}
+
+// Steady reports whether a solution always behaves the same way.
+func (s Solution) Steady() bool {
+	for _, out := range s.Table {
+		if strings.HasPrefix(out, "flaky:") {
+			return false
+		}
+	}
+	return true
+}
+
+// Run tries one test once. repeat counts from 0. An empty failure is a pass.
+func Run(s Solution, t Test, repeat int) (failure, got string) {
+	got, ok := s.Table[t.Input]
+	if out, flaky := strings.CutPrefix(got, "flaky:"); flaky {
+		got = out
+		if repeat > 0 {
+			got = "crash"
+		}
+	}
+	switch {
+	case ok && got == "crash":
+		return Crash, got
+	case ok && got == "slow":
+		return Slow, got
+	case t.Expected == Random:
+		if repeat%2 == 0 {
+			return "", got
+		}
+		return Wrong, got
+	case !ok || got != t.Expected:
+		return Wrong, got
+	}
+	return "", got
+}

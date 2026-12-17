@@ -1,0 +1,263 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+
+	"balto/internal/engine"
+	m "balto/internal/machine"
+	"balto/internal/toy"
+)
+
+type wrongAnswer struct {
+	Requirement int
+	Solution    json.RawMessage
+}
+
+// work is one test run, with everything it needs read in advance.
+type work struct {
+	ID, Piece, Result int64
+	Purpose           string
+	Attempt           *int64
+	TestsAttempt      *int64
+	Lease             int
+
+	solution toy.Solution
+	tests    []TestCase
+	bodies   []toy.Test
+	wrong    []wrongAnswer
+	tested   []int
+}
+
+type outcome struct{ failure, got string }
+
+// findings is what a run found out. At most one of bad and failed is set.
+type findings struct {
+	results map[int64]outcome
+	unfit   map[int64]bool // auditor tests that give different results when repeated
+	bad     string         // what is wrong with the tests
+	failed  string         // what is wrong with the solution, safe to show impl
+	detail  string         // the same in full, for the operator
+}
+
+// Recover queues the test runs that the last server was doing when it ended.
+// Only one server is ever active, so at startup nobody else can be doing them.
+func (s *Server) Recover(ctx context.Context) error {
+	return s.db.Tx(ctx, "recover", func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, "update test_runs set status = 'queued' where status = 'running'")
+		return err
+	})
+}
+
+// TestStep does the next waiting test run, if there is one.
+func (s *Server) TestStep(ctx context.Context) (bool, error) {
+	w, err := s.claimRun(ctx)
+	if err != nil || w == nil {
+		return false, err
+	}
+	return true, s.finishRun(ctx, w, w.run(s.cfg.LandingRepeats))
+}
+
+var errIdle = errors.New("no test run is waiting")
+
+func (s *Server) claimRun(ctx context.Context) (*work, error) {
+	var w *work
+	err := s.db.Tx(ctx, "test claim", func(tx pgx.Tx) error {
+		w = &work{}
+		now := s.now()
+		err := tx.QueryRow(ctx, `update test_runs set status = 'running', lease = lease + 1, lease_until = $2 where id = (
+				select t.id from test_runs t join pieces p on p.id = t.piece_id join runs r on r.id = p.run_id
+				where r.status = 'active' and (t.status = 'queued' or (t.status = 'running' and t.lease_until <= $1))
+				order by t.id limit 1 for no key update of t skip locked)
+			returning id, piece_id, result_id, purpose, attempt_id, tests_attempt, lease`, now, now.Add(s.cfg.RunLease)).
+			Scan(&w.ID, &w.Piece, &w.Result, &w.Purpose, &w.Attempt, &w.TestsAttempt, &w.Lease)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errIdle // nothing to commit
+		}
+		if err != nil {
+			return err
+		}
+		return s.load(ctx, tx, w)
+	})
+	if errors.Is(err, errIdle) {
+		return nil, nil
+	}
+	return w, err
+}
+
+func (s *Server) load(ctx context.Context, tx pgx.Tx, w *work) error {
+	var raw json.RawMessage
+	if err := tx.QueryRow(ctx, "select solution from results where id = $1", w.Result).Scan(&raw); err != nil {
+		return err
+	}
+	var err error
+	if w.solution, err = toy.ParseSolution(raw); err != nil {
+		return err
+	}
+	// An audit run tries only that attempt's new tests.
+	sql, arg := "select id, kind, requirement, body from ("+engine.ActiveTests+") t order by id", w.Piece
+	if w.Purpose == "audit" {
+		sql, arg = "select id, kind, requirement, body from tests where attempt_id = $1 and valid is null order by id", *w.Attempt
+	}
+	rows, err := tx.Query(ctx, sql, arg)
+	if err != nil {
+		return err
+	}
+	if w.tests, err = pgx.CollectRows(rows, pgx.RowToStructByPos[TestCase]); err != nil {
+		return err
+	}
+	for _, t := range w.tests {
+		b, err := toy.ParseTest(t.Body)
+		if err != nil {
+			return err
+		}
+		w.bodies = append(w.bodies, b)
+	}
+	if rows, err = tx.Query(ctx, `select a.requirement, a.solution from wrong_answers a join pieces p on p.wrong_attempt = a.attempt_id
+		where p.id = $1 order by a.id`, w.Piece); err != nil {
+		return err
+	}
+	if w.wrong, err = pgx.CollectRows(rows, pgx.RowToStructByPos[wrongAnswer]); err != nil {
+		return err
+	}
+	rows, err = tx.Query(ctx, `select number from requirements where not judged and spec_id =
+		(select id from specs where piece_id = $1 order by version desc limit 1) order by number`, w.Piece)
+	if err != nil {
+		return err
+	}
+	w.tested, err = pgx.CollectRows(rows, pgx.RowTo[int])
+	return err
+}
+
+// run does the work without touching the database.
+func (w *work) run(landingRepeats int) findings {
+	f := findings{results: map[int64]outcome{}, unfit: map[int64]bool{}}
+	if w.Purpose != "landing" {
+		if f.bad = w.testTheTests(&f); f.bad != "" {
+			return f
+		}
+	}
+	repeats := 1
+	if w.Purpose == "landing" {
+		repeats = landingRepeats
+	}
+	var safe, full []string
+	for i, t := range w.tests {
+		if f.unfit[t.ID] {
+			continue
+		}
+		var o outcome
+		for n := 0; n < repeats && o.failure == ""; n++ {
+			o.failure, o.got = toy.Run(w.solution, w.bodies[i], n)
+		}
+		f.results[t.ID] = o
+		if o.failure == "" {
+			continue
+		}
+		all := fmt.Sprintf("requirement %d: %s (%s test %d: input %q should give %q, got %q)",
+			t.Requirement, o.failure, t.Kind, t.ID, w.bodies[i].Input, w.bodies[i].Expected, o.got)
+		full = append(full, all)
+		if t.Kind != "example" {
+			all = fmt.Sprintf("requirement %d: %s (hidden test)", t.Requirement, o.failure)
+		}
+		safe = append(safe, all)
+	}
+	f.failed, f.detail = strings.Join(safe, "; "), strings.Join(full, "; ")
+	return f
+}
+
+// testTheTests returns what is wrong with the tests, or "". QA sees the text, so
+// it must say nothing about the solution. In an audit run it only finds the
+// auditor's unfit tests, since those are not QA's to mend.
+func (w *work) testTheTests(f *findings) string {
+	answers := []toy.Solution{toy.Empty}
+	names := []string{"the empty answer"}
+	for _, a := range w.wrong {
+		sol, err := toy.ParseSolution(a.Solution)
+		if err != nil {
+			return err.Error()
+		}
+		answers = append(answers, sol)
+		names = append(names, fmt.Sprintf("a wrong answer for requirement %d: %s", a.Requirement, a.Solution))
+	}
+	audit := w.Purpose == "audit"
+	covered := map[int]bool{}
+	for _, t := range w.tests {
+		covered[t.Requirement] = true
+	}
+	if r := missing(w.tested, covered); r != 0 && !audit {
+		return fmt.Sprintf("requirement %d has no test", r)
+	}
+	for i, a := range answers {
+		rejected := false
+		for j, t := range w.tests {
+			first, _ := toy.Run(a, w.bodies[j], 0)
+			second, _ := toy.Run(a, w.bodies[j], 1)
+			if first != second {
+				if !audit {
+					return fmt.Sprintf("test %d gives different results when repeated", t.ID)
+				}
+				f.unfit[t.ID] = true
+			}
+			rejected = rejected || first != ""
+		}
+		if !rejected && !audit && len(w.tested) > 0 {
+			return "every test passes " + names[i]
+		}
+	}
+	return ""
+}
+
+func (s *Server) finishRun(ctx context.Context, w *work, f findings) error {
+	return s.db.Tx(ctx, "test done "+w.Purpose, func(tx pgx.Tx) error {
+		p, err := engine.Lock(ctx, tx, w.Piece, w.Purpose == "landing")
+		if err != nil {
+			return err
+		}
+		status := "passed"
+		if f.bad != "" || f.failed != "" {
+			status = "failed"
+		}
+		// A run that was cancelled, or taken over after its lease ran out, changes nothing.
+		tag, err := tx.Exec(ctx, "update test_runs set status = $3, ended_at = $4 where id = $1 and lease = $2 and status = 'running'",
+			w.ID, w.Lease, status, s.now())
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		for id, o := range f.results {
+			if _, err := tx.Exec(ctx, "insert into test_results values ($1, $2, $3, $4, $5)", w.ID, id, o.failure == "", o.failure, o.got); err != nil {
+				return err
+			}
+		}
+		ev := engine.Change{Reason: f.failed, Detail: f.detail}
+		switch {
+		case w.Purpose == "audit":
+			for _, t := range w.tests {
+				if _, err := tx.Exec(ctx, "update tests set valid = $2 where id = $1", t.ID, !f.unfit[t.ID]); err != nil {
+					return err
+				}
+			}
+			if f.failed == "" {
+				return nil
+			}
+			ev.Event.Kind = m.AuditFailed
+		case f.bad != "":
+			ev.Event.Kind, ev.Reason = m.TestsBad, f.bad
+		case w.Purpose == "landing" && f.failed != "":
+			ev.Event.Kind = m.LandingFailed
+			ev.Reason = "repeating the tests before landing: " + f.failed
+		case w.Purpose == "landing":
+			ev.Event.Kind = m.LandingPassed
+		case f.failed != "":
+			ev.Event.Kind = m.SolutionFailed
+		default:
+			ev.Event.Kind = m.TestingPassed
+		}
+		return engine.Apply(ctx, tx, p, ev, s.now())
+	})
+}

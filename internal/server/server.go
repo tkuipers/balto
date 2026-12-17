@@ -1,0 +1,520 @@
+// Package server runs the state machine for workers and the operator.
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"balto/internal/engine"
+	m "balto/internal/machine"
+	"balto/internal/store"
+)
+
+// Protocol is the version of the worker protocol. A worker with another version gets no work.
+const Protocol = 1
+
+// Config holds the starting values. Zero fields take the defaults.
+type Config struct {
+	Now            func() time.Time
+	Silence        time.Duration // a worker silent for this long has lost its jobs
+	JobLimit       time.Duration // how long one attempt may take
+	JobGrace       time.Duration // how long after that the server waits for the worker to stop it
+	Defer          time.Duration // how long a check waits for a more independent worker
+	RunLease       time.Duration // how long one test run may take before another try
+	LandingRepeats int
+}
+
+type Server struct {
+	db      *store.DB
+	cfg     Config
+	started time.Time
+}
+
+func New(db *store.DB, cfg Config) *Server {
+	def := func(d *time.Duration, v time.Duration) {
+		if *d == 0 {
+			*d = v
+		}
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	def(&cfg.Silence, 2*time.Minute)
+	def(&cfg.JobLimit, 30*time.Minute)
+	def(&cfg.JobGrace, time.Minute)
+	def(&cfg.Defer, 30*time.Second)
+	def(&cfg.RunLease, 5*time.Minute)
+	if cfg.LandingRepeats == 0 {
+		cfg.LandingRepeats = 5
+	}
+	s := &Server{db: db, cfg: cfg}
+	s.started = s.now()
+	return s
+}
+
+// now is cut to what Postgres can store, so that times read back compare equal.
+func (s *Server) now() time.Time { return s.cfg.Now().UTC().Truncate(time.Microsecond) }
+
+// Error is a refusal that the caller can act on.
+type Error struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e *Error) Error() string { return e.Message }
+
+func refuse(code, format string, a ...any) *Error { return &Error{code, fmt.Sprintf(format, a...)} }
+
+// Codes that tell a worker to stop what it is doing.
+const (
+	CodeUnauthorized = "unauthorized"
+	CodeReplaced     = "replaced"
+	CodeRevoked      = "token_revoked"
+	CodeVersion      = "wrong_version"
+)
+
+func newToken() (string, []byte) {
+	b := make([]byte, 32)
+	rand.Read(b)
+	t := base64.RawURLEncoding.EncodeToString(b)
+	return t, hash(t)
+}
+
+func hash(token string) []byte {
+	h := sha256.Sum256([]byte(token))
+	return h[:]
+}
+
+// Job is what a worker needs to start an agent. The agent gets the rest through tools.
+type Job struct {
+	Attempt      int64  `json:"attempt"`
+	Token        string `json:"token"`
+	Piece        int64  `json:"piece"`
+	Duty         m.Duty `json:"duty"`
+	Requirement  int    `json:"requirement,omitempty"` // for judges
+	Try          int    `json:"try"`                   // 1 the first time this job is tried on this piece
+	Model        string `json:"model"`
+	LimitSeconds int    `json:"limit_seconds"`
+}
+
+// Connect starts a new session for a worker. Whatever its last session was running is lost.
+func (s *Server) Connect(ctx context.Context, workerToken string, protocol int, models []m.Model) (session string, err error) {
+	if protocol != Protocol {
+		return "", refuse(CodeVersion, "this server speaks protocol %d, and the worker %d", Protocol, protocol)
+	}
+	if len(models) == 0 {
+		return "", refuse("no_models", "the worker offers no models")
+	}
+	for _, x := range models {
+		if x.Name == "" || x.Family == "" || (x.Strength != m.Cheap && x.Strength != m.Strong) {
+			return "", refuse("bad_model", "model %q needs a name, a family, and a strength of cheap or strong", x.Name)
+		}
+	}
+	session = rand.Text()
+	var old []int64
+	err = s.db.Tx(ctx, "connect", func(tx pgx.Tx) error {
+		var id int64
+		err := tx.QueryRow(ctx, `update workers set session = $2, last_seen = $3, free = 0 where token_hash = $1 and not revoked returning id`,
+			hash(workerToken), session, s.now()).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return refuse(CodeUnauthorized, "unknown worker token")
+		} else if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "delete from worker_models where worker_id = $1", id); err != nil {
+			return err
+		}
+		for i, x := range models {
+			if _, err := tx.Exec(ctx, "insert into worker_models values ($1, $2, $3, $4, $5)", id, i, x.Name, x.Family, x.Strength); err != nil {
+				return err
+			}
+		}
+		old, err = ids(ctx, tx, "select id from attempts where worker_id = $1 and ended_at is null order by id", id)
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	for _, a := range old {
+		if err := s.lose(ctx, a, "the worker restarted"); err != nil {
+			return "", err
+		}
+	}
+	return session, nil
+}
+
+func ids(ctx context.Context, tx pgx.Tx, sql string, args ...any) ([]int64, error) {
+	rows, err := tx.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[int64])
+}
+
+// seen checks a worker's session and records that it is alive.
+func (s *Server) seen(ctx context.Context, tx pgx.Tx, session string, free int) (int64, error) {
+	var id int64
+	err := tx.QueryRow(ctx, "update workers set last_seen = $2, free = $3 where session = $1 and $1 <> '' and not revoked returning id",
+		session, s.now(), free).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, refuse(CodeReplaced, "this worker was revoked, or connected again from somewhere else")
+	}
+	return id, err
+}
+
+type candidate struct {
+	Job, Piece, Run         int64
+	Duty                    m.Duty
+	Slot                    int
+	ReadyAt                 time.Time
+	Avoid                   string
+	ImplFailed              int
+	Worked                  []string
+	MakerModel, MakerFamily string
+}
+
+// Claim gives a worker up to free jobs. It never waits for a lock, so it cannot
+// deadlock; whatever another transaction holds is left for the next call.
+func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, error) {
+	var got []Job
+	err := s.db.Tx(ctx, "claim", func(tx pgx.Tx) error {
+		got = nil
+		worker, err := s.seen(ctx, tx, session, free)
+		if err != nil || free <= 0 {
+			return err
+		}
+		now := s.now()
+		offers, err := s.offers(ctx, tx, worker, now)
+		if err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `
+			select j.id, j.piece_id, p.run_id, j.duty, j.slot, j.ready_at, j.avoid, coalesce((p.failed->>'impl')::int, 0),
+				coalesce((select array_agg(distinct a.family) from attempts a where a.piece_id = p.id
+					and (a.outcome is null or a.outcome in ('done', 'failed', 'cancelled'))), '{}'),
+				coalesce(maker.model, ''), coalesce(maker.family, '')
+			from jobs j
+			join pieces p on p.id = j.piece_id
+			join runs r on r.id = p.run_id and r.status = 'active'
+			left join attempts maker on maker.id = case j.duty
+				when 'plan_review' then (select attempt_id from plans where id = p.plan_id)
+				when 'audit' then (select attempt_id from results where id = p.result_id)
+				when 'judge' then (select attempt_id from results where id = p.result_id)
+				when 'check_description' then (select attempt_id from descriptions where id = p.description_id) end
+			where j.status = 'ready' and j.ready_at <= $1
+			order by j.duty in ('plan_review', 'audit', 'judge', 'check_description') desc, j.ready_at, j.id
+			limit 100`, now)
+		if err != nil {
+			return err
+		}
+		waiting, err := pgx.CollectRows(rows, pgx.RowToStructByPos[candidate])
+		if err != nil {
+			return err
+		}
+		for _, c := range waiting {
+			if len(got) == free {
+				break
+			}
+			need := m.Need{Duty: c.Duty, ImplFailed: c.ImplFailed, Worked: c.Worked, Avoid: c.Avoid,
+				Maker: m.Model{Name: c.MakerModel, Family: c.MakerFamily}}
+			model, level, ok := m.Choose(need, offers[worker])
+			if !ok {
+				break
+			}
+			if level > 1 && now.Sub(c.ReadyAt) < s.cfg.Defer && betterElsewhere(need, level, worker, offers) {
+				continue
+			}
+			job, err := s.assign(ctx, tx, c, worker, model, level, now)
+			if err != nil {
+				return err
+			}
+			if job != nil {
+				got = append(got, *job)
+			}
+		}
+		_, err = tx.Exec(ctx, "update workers set free = $2 where id = $1", worker, free-len(got))
+		return err
+	})
+	return got, err
+}
+
+// offers lists the models of this worker, and of every other live one with room.
+func (s *Server) offers(ctx context.Context, tx pgx.Tx, worker int64, now time.Time) (map[int64][]m.Model, error) {
+	rows, err := tx.Query(ctx, `select w.id, o.name, o.family, o.strength from workers w join worker_models o on o.worker_id = w.id
+		where w.id = $1 or (not w.revoked and w.session <> '' and w.free > 0 and w.last_seen > $2) order by w.id, o.position`,
+		worker, now.Add(-s.cfg.Silence))
+	if err != nil {
+		return nil, err
+	}
+	all := map[int64][]m.Model{}
+	var id int64
+	var x m.Model
+	_, err = pgx.ForEachRow(rows, []any{&id, &x.Name, &x.Family, &x.Strength}, func() error {
+		all[id] = append(all[id], x)
+		return nil
+	})
+	return all, err
+}
+
+func betterElsewhere(n m.Need, level int, worker int64, offers map[int64][]m.Model) bool {
+	for id, models := range offers {
+		if _, l, ok := m.Choose(n, models); id != worker && ok && l < level {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) assign(ctx context.Context, tx pgx.Tx, c candidate, worker int64, model m.Model, level int, now time.Time) (*Job, error) {
+	// Both rows are read again under a lock, since the list was read without one.
+	var ok bool
+	err := tx.QueryRow(ctx, "select status = 'active' from runs where id = $1 for share skip locked", c.Run).Scan(&ok)
+	if err == nil && ok {
+		err = tx.QueryRow(ctx, "select status = 'ready' from jobs where id = $1 for no key update skip locked", c.Job).Scan(&ok)
+	}
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !ok) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	token, h := newToken()
+	job := &Job{Token: token, Piece: c.Piece, Duty: c.Duty, Model: model.Name, LimitSeconds: int(s.cfg.JobLimit.Seconds())}
+	if c.Duty == m.Judge {
+		job.Requirement = m.JudgeRequirement(c.Slot)
+	}
+	if err := tx.QueryRow(ctx, `select 1 + count(*) from attempts a join jobs j on j.id = a.job_id
+		where j.piece_id = $1 and j.duty = $2 and j.slot = $3`, c.Piece, c.Duty, c.Slot).Scan(&job.Try); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, "update jobs set status = 'leased' where id = $1", c.Job); err != nil {
+		return nil, err
+	}
+	err = tx.QueryRow(ctx, `insert into attempts (job_id, piece_id, duty, worker_id, model, family, strength, independence, token_hash, started_at, deadline)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning id`,
+		c.Job, c.Piece, c.Duty, worker, model.Name, model.Family, model.Strength, level, h, now, now.Add(s.cfg.JobLimit)).Scan(&job.Attempt)
+	return job, err
+}
+
+// Heartbeat records which attempts a worker is running, and returns those it should stop.
+func (s *Server) Heartbeat(ctx context.Context, session string, running []int64, free int) (stop []int64, err error) {
+	var missing []int64
+	if running == nil {
+		running = []int64{}
+	}
+	err = s.db.Tx(ctx, "heartbeat", func(tx pgx.Tx) error {
+		worker, err := s.seen(ctx, tx, session, free)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `update attempts set listed = true where worker_id = $1 and ended_at is null and not listed and id = any($2)`,
+			worker, running); err != nil {
+			return err
+		}
+		if missing, err = ids(ctx, tx, `select id from attempts where worker_id = $1 and ended_at is null and listed and id <> all($2) order by id`,
+			worker, running); err != nil {
+			return err
+		}
+		live, err := ids(ctx, tx, "select id from attempts where worker_id = $1 and ended_at is null", worker)
+		if err != nil {
+			return err
+		}
+		stop = slices.DeleteFunc(slices.Clone(running), func(a int64) bool { return slices.Contains(live, a) })
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range missing {
+		if err := s.lose(ctx, a, "the worker stopped reporting this job"); err != nil {
+			return nil, err
+		}
+	}
+	return stop, nil
+}
+
+// attempt is a row of attempts with its job.
+type attempt struct {
+	ID, Job, Piece, Worker int64
+	Key                    m.JobKey
+	Model                  string
+	Independence           int
+	BlindLocked            bool
+	Outcome                *string
+}
+
+func loadAttempt(ctx context.Context, tx pgx.Tx, where string, arg any) (*attempt, error) {
+	a := &attempt{}
+	err := tx.QueryRow(ctx, `select a.id, a.job_id, a.piece_id, a.worker_id, j.duty, j.slot, a.model, a.independence, a.blind_locked, a.outcome
+		from attempts a join jobs j on j.id = a.job_id where a.`+where+` = $1`, arg).
+		Scan(&a.ID, &a.Job, &a.Piece, &a.Worker, &a.Key.Duty, &a.Key.Slot, &a.Model, &a.Independence, &a.BlindLocked, &a.Outcome)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, refuse(CodeRevoked, "this job token is not valid")
+	}
+	return a, err
+}
+
+// endAttempt locks a live attempt's piece and lets fn end it. It does nothing if the attempt has already ended.
+func (s *Server) endAttempt(ctx context.Context, id int64, name string, fn func(pgx.Tx, *engine.Piece, *attempt) error) error {
+	return s.db.Tx(ctx, name, func(tx pgx.Tx) error {
+		a, err := loadAttempt(ctx, tx, "id", id)
+		if err != nil {
+			return err
+		}
+		p, err := engine.Lock(ctx, tx, a.Piece, false)
+		if err != nil {
+			return err
+		}
+		if a, err = loadAttempt(ctx, tx, "id", id); err != nil || a.Outcome != nil {
+			return err
+		}
+		return fn(tx, p, a)
+	})
+}
+
+func (s *Server) lose(ctx context.Context, id int64, reason string) error {
+	return s.endAttempt(ctx, id, "lose", func(tx pgx.Tx, p *engine.Piece, a *attempt) error {
+		return engine.Apply(ctx, tx, p, engine.Change{Event: m.Event{Kind: m.JobLost, Job: a.Key}, Attempt: a.ID, Outcome: "lost", Reason: reason}, s.now())
+	})
+}
+
+func (s *Server) fail(ctx context.Context, id int64, reason string) error {
+	return s.endAttempt(ctx, id, "fail", func(tx pgx.Tx, p *engine.Piece, a *attempt) error {
+		return engine.Apply(ctx, tx, p, engine.Change{Event: m.Event{Kind: m.JobFailed, Job: a.Key}, Attempt: a.ID, Outcome: "failed", Reason: reason}, s.now())
+	})
+}
+
+func (s *Server) release(ctx context.Context, id int64, outcome, reason string) error {
+	return s.endAttempt(ctx, id, "release", func(tx pgx.Tx, p *engine.Piece, a *attempt) error {
+		avoid := ""
+		if outcome == "outage" {
+			avoid = a.Model
+		}
+		return engine.Release(ctx, tx, p, a.Key, outcome, reason, avoid, outcome == "outage", s.now())
+	})
+}
+
+// Why an agent's run ended, as its worker reports it.
+const (
+	EndFinished = "finished" // the agent ended by itself
+	EndTimeout  = "timeout"
+	EndOutage   = "outage"
+	EndStopped  = "stopped" // the worker is shutting down
+)
+
+// Ended reports that an agent is no longer running. After a submission it changes nothing.
+func (s *Server) Ended(ctx context.Context, session, token, why, detail string) error {
+	var a *attempt
+	err := s.db.Tx(ctx, "ended", func(tx pgx.Tx) (err error) {
+		a, err = s.authorize(ctx, tx, session, token)
+		return err
+	})
+	if err != nil || a.Outcome != nil {
+		return err
+	}
+	if len(detail) > 500 {
+		detail = detail[:500]
+	}
+	switch why {
+	case EndFinished:
+		return s.fail(ctx, a.ID, "the run ended without submitting anything")
+	case EndTimeout:
+		return s.fail(ctx, a.ID, "the run passed its time limit")
+	case EndOutage:
+		return s.release(ctx, a.ID, "outage", detail)
+	case EndStopped:
+		return s.release(ctx, a.ID, "stopped", "the worker was shut down")
+	}
+	return refuse("bad_request", "unknown reason %q", why)
+}
+
+func (s *Server) authorize(ctx context.Context, tx pgx.Tx, session, token string) (*attempt, error) {
+	var worker int64
+	err := tx.QueryRow(ctx, "select id from workers where session = $1 and $1 <> '' and not revoked", session).Scan(&worker)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, refuse(CodeReplaced, "this worker was revoked, or connected again from somewhere else")
+	} else if err != nil {
+		return nil, err
+	}
+	a, err := loadAttempt(ctx, tx, "token_hash", hash(token))
+	if err == nil && a.Worker != worker {
+		return nil, refuse(CodeRevoked, "this job token is not valid")
+	}
+	return a, err
+}
+
+// Sweep releases the jobs of silent workers, jobs that never reached their
+// worker, and jobs whose worker did not stop them in time. Silence is not
+// counted from before this server started.
+func (s *Server) Sweep(ctx context.Context) error {
+	now := s.now()
+	since := func(col string) string { return "greatest(" + col + ", $1::timestamptz)" }
+	var silent, unlisted, late []int64
+	err := s.db.Tx(ctx, "sweep", func(tx pgx.Tx) (err error) {
+		if silent, err = ids(ctx, tx, `select a.id from attempts a join workers w on w.id = a.worker_id
+			where a.ended_at is null and `+since("w.last_seen")+` <= $2 order by a.id`, s.started, now.Add(-s.cfg.Silence)); err != nil {
+			return err
+		}
+		if unlisted, err = ids(ctx, tx, `select a.id from attempts a where a.ended_at is null and not a.listed
+			and `+since("a.started_at")+` <= $2 order by a.id`, s.started, now.Add(-s.cfg.Silence)); err != nil {
+			return err
+		}
+		late, err = ids(ctx, tx, "select id from attempts where ended_at is null and deadline <= $1 order by id", now.Add(-s.cfg.JobGrace))
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	for _, a := range silent {
+		if err := s.lose(ctx, a, "the worker went silent"); err != nil {
+			return err
+		}
+	}
+	for _, a := range unlisted {
+		if err := s.release(ctx, a, "stopped", "the worker never received this job"); err != nil {
+			return err
+		}
+	}
+	for _, a := range late {
+		if err := s.fail(ctx, a, "the run passed its time limit"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Loop sweeps and runs tests until ctx ends.
+func (s *Server) Loop(ctx context.Context, sweepEvery, testEvery time.Duration) {
+	sweep, test := time.NewTicker(sweepEvery), time.NewTicker(testEvery)
+	defer sweep.Stop()
+	defer test.Stop()
+	report := func(what string, err error) {
+		if err != nil && ctx.Err() == nil && !errors.Is(err, store.ErrCrashed) {
+			slog.Error(what, "error", err)
+		}
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-sweep.C:
+			report("sweep", s.Sweep(ctx))
+		case <-test.C:
+			for {
+				did, err := s.TestStep(ctx)
+				report("test run", err)
+				if !did || err != nil || ctx.Err() != nil {
+					break
+				}
+			}
+		}
+	}
+}

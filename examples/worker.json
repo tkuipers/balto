@@ -1,0 +1,9 @@
+{
+  "slots": 4,
+  "think_ms": 500,
+  "scenario": "scenario.json",
+  "models": [
+    { "name": "fake-small", "family": "red", "strength": "cheap" },
+    { "name": "fake-large", "family": "blue", "strength": "strong" }
+  ]
+}
