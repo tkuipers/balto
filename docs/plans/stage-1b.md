@@ -1,6 +1,6 @@
 # Stage 1b: from a conversation to many pieces
 
-Status: waiting for Tyler's approval. No code yet.
+Status: approved by Tyler on 2026-12-17. Being built.
 
 ## What you get
 

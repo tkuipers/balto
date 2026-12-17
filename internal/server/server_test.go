@@ -275,8 +275,11 @@ func TestGoingWrong(t *testing.T) {
 			// The other jobs that until claimed are lost with the worker, and tried again.
 			w = r.connect("w2", cheapA, strongB)
 			r.ok(r.RevokeWorker(ctx, "w"))
-			if c.to == m.Building && (c.duty == m.Tests || c.duty == m.Build) {
-				for range 3 {
+			if c.to == m.Building && (c.duty == m.Tests || c.duty == m.Build || c.duty == m.Audit) {
+				for range 4 {
+					if d, _ := r.Piece(ctx, piece); d.Failed[c.charged] > 0 {
+						break
+					}
 					for _, o := range r.claim(w) {
 						r.do(w, o, "")
 					}
@@ -331,6 +334,7 @@ func TestWeakTestsGoBack(t *testing.T) {
 		}
 		r.do(w, j, how)
 	}
+	r.do(w, r.claim(w)[m.CheckTests], "")
 	r.tests()
 	d, err := r.Piece(ctx, piece)
 	r.ok(err)
@@ -533,9 +537,10 @@ func TestWaitsForABetterChecker(t *testing.T) {
 
 func TestToolsPerDuty(t *testing.T) {
 	all := []string{"get_piece", "submit_plan", "submit_plan_review", "submit_tests", "submit_wrong_answers", "run_examples",
-		"submit_result", "get_solution", "submit_verdict", "submit_description", "report_mismatch"}
+		"submit_result", "get_solution", "submit_verdict", "submit_description", "report_mismatch", "submit_test_check", "submit_ruling"}
 	allowed := map[m.Duty]string{
 		m.Design: "get_piece submit_plan", m.PlanReview: "get_piece submit_plan_review", m.Tests: "get_piece submit_tests",
+		m.CheckTests: "get_piece submit_test_check", m.Ruling: "get_piece submit_ruling",
 		m.WrongAnswers: "get_piece submit_wrong_answers", m.Build: "get_piece run_examples submit_result",
 		m.Audit: "get_piece submit_tests get_solution submit_verdict", m.Judge: "get_piece get_solution submit_verdict",
 		m.Describe: "get_piece submit_description report_mismatch", m.CheckDescription: "get_piece get_solution submit_verdict",
@@ -543,7 +548,10 @@ func TestToolsPerDuty(t *testing.T) {
 	for _, d := range m.Duties {
 		r := newRig(t)
 		w := r.connect("w", cheapA, strongB)
-		r.start(spec)
+		_, piece := r.start(spec)
+		if d == m.Ruling {
+			r.reach(w, piece, m.Arbitration, map[m.Duty]string{m.Build: worker.DoBad})
+		}
 		j := r.until(w, d)
 		for _, tool := range all {
 			a := r.tool(w, j, tool, map[string]any{"nonsense": 1})
@@ -633,9 +641,16 @@ func TestNothingLeaks(t *testing.T) {
 	hides(ok(r.tool(w, impl, "get_piece", nil)), "HIDDEN", "CRASHIN", "SLOWIN")
 	hides(ok(r.tool(w, impl, "run_examples", table("open", "1"))), "HIDDEN", "CRASHIN", "SLOWIN")
 	ok(r.tool(w, impl, "submit_result", table("open", "1", "HIDDENIN", "x", "CRASHIN", "crash", "SLOWIN", "slow")))
+	check := r.claim(w)[m.CheckTests]
+	a := ok(r.tool(w, check, "get_piece", nil))
+	hides(a, "APPROACH", "CONSTRAINT", "solution")
+	if !strings.Contains(string(a.Result), "HIDDENIN") {
+		t.Error("the test checker cannot see the tests")
+	}
+	ok(r.tool(w, check, "submit_test_check", nil))
 	r.tests()
 	impl = r.claim(w)[m.Build]
-	a := ok(r.tool(w, impl, "get_piece", nil))
+	a = ok(r.tool(w, impl, "get_piece", nil))
 	var v server.PieceView
 	r.ok(json.Unmarshal(a.Result, &v))
 	failures := strings.Join(v.Failures, "|")
@@ -656,6 +671,7 @@ func TestNothingLeaks(t *testing.T) {
 	r.refused(r.tool(w, audit, "submit_verdict", server.Verdict{Pass: true}), "tests_running")
 	r.tests()
 	ok(r.tool(w, audit, "submit_verdict", server.Verdict{Pass: true, Evidence: []server.Evidence{{Requirement: 1, Tests: []int64{1}}}}))
+	ok(r.tool(w, r.claim(w)[m.CheckTests], "submit_test_check", nil))
 	writer := r.claim(w)[m.Describe]
 	hides(ok(r.tool(w, writer, "get_piece", nil)), "APPROACH", "crash", "wrong answer")
 

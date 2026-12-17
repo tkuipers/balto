@@ -34,11 +34,12 @@ func TestLateTestRuns(t *testing.T) {
 		m.Design:     {"submit_plan", `{"interface":"i","approach":"a"}`},
 		m.PlanReview: {"submit_plan_review", `{"pass":true}`},
 		m.Tests:      {"submit_tests", `{"done":true,"tests":[{"kind":"hidden","requirement":1,"body":{"input":"1","expected":"2"}}]}`},
+		m.CheckTests: {"submit_test_check", `{}`},
 		m.WrongAnswers: {"submit_wrong_answers",
 			`{"answers":[{"requirement":1,"solution":{"table":{"1":"3"}}}]}`},
 		m.Build: {"submit_result", `{"solution":{"table":{"1":"2"}}}`},
 	}
-	for range 3 {
+	for range 4 {
 		jobs, err := s.Claim(ctx, w, 5)
 		ok(err)
 		for _, j := range jobs {

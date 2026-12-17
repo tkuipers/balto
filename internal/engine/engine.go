@@ -25,12 +25,15 @@ var (
 )
 
 type Piece struct {
-	ID, RunID, ProjectID, SpecID int64
-	RunStatus, Guidance          string
-	Snap                         m.Snapshot
-	PlanID, TestsAttempt         *int64
-	WrongAttempt, ResultID       *int64
-	DescID                       *int64
+	ID, RunID, ProjectID   int64
+	SpecID                 int64  // the latest version; 0 if a conversation has none yet
+	Kind                   string // goal, or plan for a conversation
+	RunStatus, Guidance    string
+	Snap                   m.Snapshot
+	PlanID, TestsAttempt   *int64
+	WrongAttempt, ResultID *int64
+	DescID, AuditAttempt   *int64
+	PinnedSpec, ChangesID  *int64 // a conversation's: the version being read, and the list of changes
 }
 
 // Lock locks a piece for a change and loads it. whole also locks its project
@@ -56,19 +59,28 @@ func Lock(ctx context.Context, tx pgx.Tx, id int64, whole bool) (*Piece, error) 
 		return nil, err
 	}
 	s := &p.Snap
-	if err := tx.QueryRow(ctx, `select state, left_state, guidance, failed, lost, plan_id, plan_ok, tests_attempt,
-			wrong_attempt, result_id, audit_ok, judges_ok, description_id
+	if err := tx.QueryRow(ctx, `select kind, state, left_state, guidance, failed, lost, plan_id, plan_ok, tests_attempt, tests_ok,
+			wrong_attempt, result_id, audit_attempt, audit_ok, judges_ok, description_id, replied, signed, pinned_spec, changes_id
 		from pieces where id = $1 for no key update`, id).
-		Scan(&s.State, &s.Left, &p.Guidance, &s.Failed, &s.Lost, &p.PlanID, &s.Have.PlanOK, &p.TestsAttempt,
-			&p.WrongAttempt, &p.ResultID, &s.Have.AuditOK, &s.Have.JudgesOK, &p.DescID); err != nil {
+		Scan(&p.Kind, &s.State, &s.Left, &p.Guidance, &s.Failed, &s.Lost, &p.PlanID, &s.Have.PlanOK, &p.TestsAttempt, &s.Have.TestsOK,
+			&p.WrongAttempt, &p.ResultID, &p.AuditAttempt, &s.Have.AuditOK, &s.Have.JudgesOK, &p.DescID,
+			&s.Have.Replied, &s.Have.Signed, &p.PinnedSpec, &p.ChangesID); err != nil {
 		return nil, err
 	}
 	s.Have.Plan, s.Have.Tests, s.Have.Wrong = p.PlanID != nil, p.TestsAttempt != nil, p.WrongAttempt != nil
 	s.Have.Result, s.Have.Desc = p.ResultID != nil, p.DescID != nil
+	s.Have.Audit, s.Have.Changes = p.AuditAttempt != nil, p.ChangesID != nil
 	if err := tx.QueryRow(ctx, `select s.id, coalesce((select array_agg(number order by number) from requirements
 			where spec_id = s.id and judged), '{}')
-		from specs s where piece_id = $1 order by version desc limit 1`, id).Scan(&p.SpecID, &s.Judged); err != nil {
+		from specs s where piece_id = $1 order by version desc limit 1`, id).Scan(&p.SpecID, &s.Judged); err != nil && !(p.Kind == "plan" && errors.Is(err, pgx.ErrNoRows)) {
 		return nil, err
+	}
+	if p.Kind == "plan" {
+		s.Judged = nil
+		if err := tx.QueryRow(ctx, `select exists (select from pieces o join runs r on r.id = o.run_id
+			where r.project_id = $1 and o.kind = 'goal' and o.state <> 'withdrawn')`, p.ProjectID).Scan(&s.Change); err != nil {
+			return nil, err
+		}
 	}
 	rows, err := tx.Query(ctx, `select duty, slot from jobs where piece_id = $1 and status in ('ready', 'leased')
 		order by id for no key update`, id)
@@ -154,13 +166,27 @@ func Apply(ctx context.Context, tx pgx.Tx, p *Piece, c Change, now time.Time) er
 	set(&p.WrongAttempt, h.Wrong, m.WrongSubmitted, c.Attempt)
 	set(&p.ResultID, h.Result, m.ResultSubmitted, c.Artifact)
 	set(&p.DescID, h.Desc, m.DescSubmitted, c.Artifact)
+	set(&p.AuditAttempt, h.Audit, m.AuditSubmitted, c.Attempt)
+	set(&p.ChangesID, h.Changes, m.ChangesSubmitted, c.Artifact)
+	if h.AuditOK && p.AuditAttempt == nil {
+		p.AuditAttempt = &c.Attempt // an audit that had no tests to check
+	}
+	if c.Event.Kind == m.SpecChanged {
+		// Every piece of work so far was made for the old spec.
+		p.PlanID, p.TestsAttempt, p.WrongAttempt, p.ResultID, p.DescID, p.AuditAttempt = nil, nil, nil, nil, nil, nil
+	}
 	if h.JudgesOK == nil {
 		h.JudgesOK = []int{}
 	}
 	exec(`update pieces set state = $2, left_state = $3, failed = $4, lost = $5, plan_id = $6, plan_ok = $7, tests_attempt = $8,
-			wrong_attempt = $9, result_id = $10, audit_ok = $11, judges_ok = $12, description_id = $13 where id = $1`,
+			wrong_attempt = $9, result_id = $10, audit_ok = $11, judges_ok = $12, description_id = $13, tests_ok = $14,
+			audit_attempt = $15, replied = $16, signed = $17, pinned_spec = $18, changes_id = $19 where id = $1`,
 		p.ID, a.State, a.Left, a.Failed, a.Lost, p.PlanID, h.PlanOK, p.TestsAttempt,
-		p.WrongAttempt, p.ResultID, h.AuditOK, h.JudgesOK, p.DescID)
+		p.WrongAttempt, p.ResultID, h.AuditOK, h.JudgesOK, p.DescID, h.TestsOK,
+		p.AuditAttempt, h.Replied, h.Signed, p.PinnedSpec, p.ChangesID)
+	if a.State == m.HandedOff || a.State == m.Withdrawn {
+		exec("update conversations set closed = true where piece_id = $1", p.ID)
+	}
 	var by *int64
 	if c.Attempt != 0 {
 		by = &c.Attempt
@@ -214,9 +240,10 @@ func Release(ctx context.Context, tx pgx.Tx, p *Piece, j m.JobKey, outcome, reas
 }
 
 // ActiveTests selects the tests that count for piece $1: QA's current ones, and
-// every auditor test that proved usable.
+// every auditor test that gives steady results. All of them must have passed the
+// check that they ask only for what the spec says.
 const ActiveTests = `select t.* from tests t join pieces p on p.id = t.piece_id
-	where t.piece_id = $1 and (t.attempt_id = p.tests_attempt or t.valid)`
+	where t.piece_id = $1 and t.fair and (t.attempt_id = p.tests_attempt or t.valid)`
 
 // AcceptProblems reads the stored evidence for a piece afresh and lists what is
 // missing. It ignores the piece's state and flags, so that a mistake in the
@@ -239,6 +266,9 @@ func AcceptProblems(ctx context.Context, tx pgx.Tx, piece int64) ([]string, erro
 				where p.id = $1 and v.duty = 'judge' and v.passed and v.result_id = p.result_id and v.slot / 2 = q.number))`},
 		{"the audit did not pass on this result", `select not exists (select from pieces p join verdicts v on v.piece_id = p.id
 			and v.duty = 'audit' and v.passed and v.result_id = p.result_id where p.id = $1)`},
+		{"the audit's own tests were not checked", `select exists (select from tests t join pieces p on p.id = t.piece_id and t.attempt_id = p.audit_attempt
+			where p.id = $1 and t.valid and t.fair is null)`},
+		{"a test is waiting for a ruling", `select exists (select from tests where piece_id = $1 and questioned)`},
 		{"the description was not checked", `select not exists (select from pieces p join descriptions d on d.id = p.description_id and d.result_id = p.result_id
 			join verdicts v on v.description_id = d.id and v.duty = 'check_description' and v.passed where p.id = $1)`},
 		{"an objection is open", `select exists (select from objections where piece_id = $1 and closed_by is null)`},

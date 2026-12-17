@@ -139,7 +139,9 @@ func (s *sim) step() {
 			do := ""
 			if r.IntN(100) < 22 {
 				options := []string{worker.DoBad, worker.DoSilent}
-				if j.Duty == m.Build {
+				if j.Duty == m.Tests || j.Duty == m.Audit {
+					options = append(options, worker.DoUnfair, worker.DoUnfair)
+				} else if j.Duty == m.Build {
 					options = append(options, worker.DoFlaky)
 				} else if j.Duty == m.Describe {
 					options = append(options, worker.DoMismatch)

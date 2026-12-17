@@ -10,22 +10,33 @@ import (
 type State string
 
 const (
-	Designing  State = "designing"
-	Building   State = "building"
-	Testing    State = "testing"
-	Auditing   State = "auditing"
-	Describing State = "describing"
-	Landing    State = "landing"
-	Accepted   State = "accepted"
-	Stuck      State = "stuck"
-	Withdrawn  State = "withdrawn"
+	// States of a conversation with the planner.
+	Talking      State = "talking"       // waiting for Tyler, or for the planner's reply
+	CheckingSpec State = "checking_spec" // an auditor is reading the spec cold
+	Ready        State = "ready"         // read, and waiting for the sign-off
+	Analysing    State = "analysing"     // signed off; working out what a change means
+	HandedOff    State = "handed_off"
+
+	// States of a piece of work.
+	Designing   State = "designing"
+	Building    State = "building"
+	Testing     State = "testing"
+	Arbitration State = "arbitration"
+	Auditing    State = "auditing"
+	Describing  State = "describing"
+	Landing     State = "landing"
+	Accepted    State = "accepted"
+	Stuck       State = "stuck"
+	Withdrawn   State = "withdrawn"
 )
 
-var States = []State{Designing, Building, Testing, Auditing, Describing, Landing, Accepted, Stuck, Withdrawn}
+var States = []State{Talking, CheckingSpec, Ready, Analysing, HandedOff, Designing, Building, Testing, Arbitration, Auditing, Describing, Landing, Accepted, Stuck, Withdrawn}
 
 type Role string
 
 const (
+	Planner   Role = "planner"
+	Analyst   Role = "analyst"
 	Architect Role = "architect"
 	QA        Role = "qa"
 	Breaker   Role = "breaker"
@@ -37,21 +48,35 @@ const (
 type Duty string
 
 const (
+	Plan             Duty = "plan" // one reply in a conversation
+	CheckSpec        Duty = "check_spec"
+	Analyse          Duty = "analyse"
+	CheckChanges     Duty = "check_changes"
 	Design           Duty = "design"
 	PlanReview       Duty = "plan_review"
 	Tests            Duty = "tests"
+	CheckTests       Duty = "check_tests" // slot 0 for QA's tests, 1 for the auditor's
 	WrongAnswers     Duty = "wrong_answers"
 	Build            Duty = "build"
+	Ruling           Duty = "ruling"
 	Audit            Duty = "audit"
 	Judge            Duty = "judge"
 	Describe         Duty = "describe"
 	CheckDescription Duty = "check_description"
 )
 
-var Duties = []Duty{Design, PlanReview, Tests, WrongAnswers, Build, Audit, Judge, Describe, CheckDescription}
+// Duties lists the duties of a piece of work, and PlanDuties those of a conversation.
+var (
+	Duties     = []Duty{Design, PlanReview, Tests, CheckTests, WrongAnswers, Build, Ruling, Audit, Judge, Describe, CheckDescription}
+	PlanDuties = []Duty{Plan, CheckSpec, Analyse, CheckChanges}
+)
 
 func (d Duty) Role() Role {
 	switch d {
+	case Plan:
+		return Planner
+	case Analyse:
+		return Analyst
 	case Design:
 		return Architect
 	case Tests:
@@ -92,11 +117,17 @@ func JudgeRequirement(slot int) int { return slot / 2 }
 
 // Have records which current, unrejected work a piece holds.
 type Have struct {
-	Plan, PlanOK         bool
-	Tests, Wrong, Result bool
-	AuditOK              bool
-	JudgesOK             []int
-	Desc                 bool
+	Plan, PlanOK   bool
+	Tests, TestsOK bool // TestsOK: checked against the spec
+	Wrong, Result  bool
+	Audit, AuditOK bool // Audit: a verdict is in, but its tests are not checked yet
+	JudgesOK       []int
+	Desc           bool
+
+	// For a conversation.
+	Replied bool // nothing that Tyler said is waiting for an answer
+	Signed  bool // Tyler has signed off on the version being read or analysed
+	Changes bool
 }
 
 type Snapshot struct {
@@ -105,6 +136,7 @@ type Snapshot struct {
 	Failed map[Role]int
 	Lost   int
 	Judged []int // numbers of the requirements that code cannot test
+	Change bool  // a conversation about a project that already has work in it
 	Live   []JobKey
 	Have   Have
 }
@@ -113,15 +145,36 @@ type Kind string
 
 const (
 	Created          Kind = "created"
+	Opened           Kind = "opened"
+	Spoke            Kind = "spoke"
+	Answered         Kind = "answered"
+	SaidReady        Kind = "said_ready"
+	SpecEdited       Kind = "spec_edited"
+	SpecSent         Kind = "spec_sent"
+	SignedOff        Kind = "signed_off"
+	SpecClear        Kind = "spec_clear"
+	SpecUnclear      Kind = "spec_unclear"
+	ChangesSubmitted Kind = "changes_submitted"
+	ChangesApproved  Kind = "changes_approved"
+	ChangesRejected  Kind = "changes_rejected"
+	SpecChanged      Kind = "spec_changed"
+
 	PlanSubmitted    Kind = "plan_submitted"
 	PlanApproved     Kind = "plan_approved"
 	PlanRejected     Kind = "plan_rejected"
 	TestsSubmitted   Kind = "tests_submitted"
+	TestsFair        Kind = "tests_fair"
+	TestsUnfair      Kind = "tests_unfair" // too many were set aside: a requirement has none left
 	WrongSubmitted   Kind = "wrong_answers_submitted"
 	ResultSubmitted  Kind = "result_submitted"
 	TestsBad         Kind = "tests_bad"
 	SolutionFailed   Kind = "solution_failed"
+	TestQuestioned   Kind = "test_questioned" // a hidden test failed for the second time
+	RuledImpl        Kind = "ruled_impl"
+	RuledTest        Kind = "ruled_test"
 	TestingPassed    Kind = "testing_passed"
+	AuditSubmitted   Kind = "audit_submitted"
+	AuditVoid        Kind = "audit_void" // the verdict rested on tests that were set aside
 	AuditPassed      Kind = "audit_passed"
 	AuditFailed      Kind = "audit_failed"
 	JudgePassed      Kind = "judge_passed"
@@ -139,16 +192,24 @@ const (
 	Retried          Kind = "retried"
 )
 
-var Kinds = []Kind{Created, PlanSubmitted, PlanApproved, PlanRejected, TestsSubmitted, WrongSubmitted,
-	ResultSubmitted, TestsBad, SolutionFailed, TestingPassed, AuditPassed, AuditFailed, JudgePassed,
+var Kinds = []Kind{Opened, Spoke, Answered, SaidReady, SpecEdited, SpecSent, SignedOff, SpecClear, SpecUnclear,
+	ChangesSubmitted, ChangesApproved, ChangesRejected, SpecChanged,
+	Created, PlanSubmitted, PlanApproved, PlanRejected, TestsSubmitted, TestsFair, TestsUnfair, WrongSubmitted,
+	ResultSubmitted, TestsBad, SolutionFailed, TestQuestioned, RuledImpl, RuledTest, TestingPassed,
+	AuditSubmitted, AuditVoid, AuditPassed, AuditFailed, JudgePassed,
 	JudgeFailed, DescSubmitted, DescApproved, DescRejected, MismatchReported, LandingPassed,
 	LandingFailed, LandingRefused, JobFailed, JobLost, RunCancelled, Retried}
 
-// Event is something that happened to a piece. Job is used by JobFailed,
-// JobLost and the judge events; other job events imply their job.
+// Event is something that happened to a piece. Job is needed by JobFailed,
+// JobLost, the judge events and the audit results; other job events imply it.
 type Event struct {
 	Kind Kind
 	Job  JobKey
+
+	More      bool // Answered, SaidReady: Tyler said more while the planner was answering
+	Read      bool // SignedOff: an auditor has already read this version
+	Ask       bool // ChangesApproved: Tyler must decide something first
+	NeedTests bool // RuledImpl, RuledTest: a requirement has no test left
 }
 
 type Decision struct {
@@ -162,20 +223,35 @@ type Decision struct {
 
 // jobOf gives the job each submission finishes.
 var jobOf = map[Kind]Duty{
+	Answered: Plan, SaidReady: Plan, SpecClear: CheckSpec, SpecUnclear: CheckSpec,
+	ChangesSubmitted: Analyse, ChangesApproved: CheckChanges, ChangesRejected: CheckChanges,
+	TestsFair: CheckTests, TestsUnfair: CheckTests, RuledImpl: Ruling, RuledTest: Ruling, AuditSubmitted: Audit,
 	PlanSubmitted: Design, PlanApproved: PlanReview, PlanRejected: PlanReview,
 	TestsSubmitted: Tests, WrongSubmitted: WrongAnswers, ResultSubmitted: Build,
-	AuditPassed: Audit, AuditFailed: Audit, JudgePassed: Judge, JudgeFailed: Judge,
+	JudgePassed: Judge, JudgeFailed: Judge,
 	DescSubmitted: Describe, MismatchReported: Describe,
 	DescApproved: CheckDescription, DescRejected: CheckDescription,
 }
 
+// auditEnds are the ways an audit ends. They come from the check of its tests, or
+// from the audit itself if it had no tests.
+var auditEnds = map[Kind]bool{AuditPassed: true, AuditFailed: true, AuditVoid: true}
+
+// AuditTests is the job that checks the auditor's own tests.
+var AuditTests = JobKey{CheckTests, 1}
+
 // serverIn gives the state in which each of the server's own findings is valid.
 var serverIn = map[Kind]State{
-	TestsBad: Testing, SolutionFailed: Testing, TestingPassed: Testing,
+	TestsBad: Testing, SolutionFailed: Testing, TestQuestioned: Testing, TestingPassed: Testing,
 	LandingPassed: Landing, LandingFailed: Landing, LandingRefused: Landing,
 }
 
-func (s State) Final() bool { return s == Accepted || s == Withdrawn }
+func (s State) Final() bool { return s == Accepted || s == Withdrawn || s == HandedOff }
+
+// Planning reports whether this is a state of a conversation that is still open.
+func (s State) Planning() bool {
+	return s == Talking || s == CheckingSpec || s == Ready || s == Analysing
+}
 
 // Want lists the jobs a piece in this position needs.
 func Want(s Snapshot) []JobKey {
@@ -187,15 +263,28 @@ func Want(s Snapshot) []JobKey {
 	}
 	h := s.Have
 	switch s.State {
+	case Talking:
+		need(!h.Replied, Plan)
+	case CheckingSpec:
+		need(true, CheckSpec)
+	case Analysing:
+		need(!h.Changes, Analyse)
+		need(h.Changes, CheckChanges)
 	case Designing:
 		need(!h.Plan, Design)
 		need(h.Plan && !h.PlanOK, PlanReview)
 	case Building:
 		need(!h.Tests, Tests)
+		need(h.Tests && !h.TestsOK, CheckTests)
 		need(!h.Wrong, WrongAnswers)
 		need(!h.Result, Build)
+	case Arbitration:
+		need(true, Ruling)
 	case Auditing:
-		need(!h.AuditOK, Audit)
+		need(!h.AuditOK && !h.Audit, Audit)
+		if h.Audit && !h.AuditOK {
+			w = append(w, AuditTests)
+		}
 		for _, r := range s.Judged {
 			for _, slot := range JudgeSlots(r) {
 				if !slices.Contains(h.JudgesOK, slot) {
@@ -249,6 +338,12 @@ func Next(s Snapshot, e Event) (Decision, error) {
 		}
 	}
 	_, submission := jobOf[e.Kind]
+	if auditEnds[e.Kind] {
+		submission = true
+		if (e.Job != JobKey{Duty: Audit}) && e.Job != AuditTests {
+			return refuse()
+		}
+	}
 	if submission || e.Kind == JobFailed || e.Kind == JobLost {
 		i := slices.Index(a.Live, e.Job)
 		if i < 0 {
@@ -270,11 +365,68 @@ func Next(s Snapshot, e Event) (Decision, error) {
 
 	// A new result makes every check of the old one void.
 	dropResult := func() {
-		h.Result, h.AuditOK, h.JudgesOK, h.Desc = false, false, nil, false
+		h.Result, h.Audit, h.AuditOK, h.JudgesOK, h.Desc = false, false, false, nil, false
 		a.State = Building
 	}
+	// Tyler has signed off on a version that has been read.
+	proceed := func() {
+		h.Signed, h.Changes = true, false
+		if a.State = HandedOff; s.Change {
+			a.State = Analysing
+		}
+	}
+	open := s.State == Talking || s.State == CheckingSpec || s.State == Ready
 
 	switch e.Kind {
+	case Opened:
+		if s.State != "" {
+			return refuse()
+		}
+		a.State, h.Replied = Talking, true
+	case Spoke, SpecEdited, SpecSent, SignedOff:
+		if !open {
+			return refuse()
+		}
+		h.Signed = false
+		switch {
+		case e.Kind == Spoke:
+			a.State, h.Replied = Talking, false
+		case e.Kind == SpecEdited:
+			a.State = Talking
+		case e.Kind == SpecSent:
+			a.State = CheckingSpec
+		case e.Read:
+			proceed()
+		default:
+			a.State, h.Signed = CheckingSpec, true
+		}
+	case Answered:
+		h.Replied = !e.More
+	case SaidReady:
+		if h.Replied = !e.More; h.Replied {
+			a.State = CheckingSpec
+		}
+	case SpecClear:
+		if a.State = Ready; h.Signed {
+			proceed()
+		}
+	case SpecUnclear:
+		a.State, h.Replied, h.Signed = Talking, false, false
+	case ChangesSubmitted:
+		h.Changes = true
+	case ChangesApproved:
+		if a.State = HandedOff; e.Ask {
+			a.State, h.Signed, h.Changes = Talking, false, false
+		}
+	case ChangesRejected:
+		h.Changes = false
+		d.Charge = Analyst
+	case SpecChanged:
+		if s.State == "" || s.State.Final() || s.State.Planning() || s.Left.Planning() {
+			return refuse()
+		}
+		a.State, a.Left, a.Have = Designing, "", Have{}
+		a.Failed, a.Lost = map[Role]int{}, 0
 	case Created:
 		if s.State != "" {
 			return refuse()
@@ -290,18 +442,42 @@ func Next(s Snapshot, e Event) (Decision, error) {
 		d.Charge = Architect
 	case TestsSubmitted:
 		h.Tests = true
+	case TestsFair:
+		h.TestsOK = true
+	case TestsUnfair:
+		h.Tests = false
+		d.Charge = QA
+	case TestQuestioned:
+		a.State = Arbitration
+	case RuledImpl:
+		dropResult()
+		d.Charge = Impl
+		if e.NeedTests {
+			h.Tests, h.TestsOK = false, false
+		}
+	case RuledTest:
+		a.State = Building
+		if e.NeedTests {
+			h.Tests, h.TestsOK = false, false
+			d.Charge = QA
+		}
+	case AuditSubmitted:
+		h.Audit = true
+	case AuditVoid:
+		h.Audit = false
+		d.Charge = Auditor
 	case WrongSubmitted:
 		h.Wrong = true
 	case ResultSubmitted:
 		h.Result = true
 	case TestsBad:
-		h.Tests = false
+		h.Tests, h.TestsOK = false, false
 		a.State = Building
 		d.Charge = QA
 	case TestingPassed:
 		a.State = Auditing
 	case AuditPassed:
-		h.AuditOK = true
+		h.Audit, h.AuditOK = true, true
 	case JudgePassed:
 		h.JudgesOK = append(h.JudgesOK, e.Job.Slot)
 	case SolutionFailed, AuditFailed, JudgeFailed, MismatchReported, LandingFailed:
@@ -335,7 +511,7 @@ func Next(s Snapshot, e Event) (Decision, error) {
 		return refuse()
 	}
 
-	if a.State == Building && h.Tests && h.Wrong && h.Result {
+	if a.State == Building && h.Tests && h.TestsOK && h.Wrong && h.Result {
 		a.State = Testing
 	}
 	if a.State == Auditing && h.AuditOK && len(Want(a)) == 0 {

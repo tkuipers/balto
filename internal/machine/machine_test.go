@@ -15,16 +15,27 @@ func at(st State) Snapshot {
 	switch st {
 	case Building:
 		s.Have = Have{Plan: true, PlanOK: true}
-	case Testing, Auditing:
-		s.Have = Have{Plan: true, PlanOK: true, Tests: true, Wrong: true, Result: true}
+	case Testing, Arbitration, Auditing:
+		s.Have = Have{Plan: true, PlanOK: true, Tests: true, TestsOK: true, Wrong: true, Result: true}
 	case Describing:
-		s.Have = Have{Plan: true, PlanOK: true, Tests: true, Wrong: true, Result: true, AuditOK: true, JudgesOK: []int{6, 7}}
+		s.Have = Have{Plan: true, PlanOK: true, Tests: true, TestsOK: true, Wrong: true, Result: true, Audit: true, AuditOK: true, JudgesOK: []int{6, 7}}
 	case Landing, Accepted:
-		s.Have = Have{Plan: true, PlanOK: true, Tests: true, Wrong: true, Result: true, AuditOK: true, JudgesOK: []int{6, 7}, Desc: true}
+		s.Have = Have{Plan: true, PlanOK: true, Tests: true, TestsOK: true, Wrong: true, Result: true, Audit: true, AuditOK: true, JudgesOK: []int{6, 7}, Desc: true}
 	case Stuck:
 		s.Left = Building
 		s.Have = Have{Plan: true, PlanOK: true}
+	case Talking, CheckingSpec, Ready:
+		s.Have.Replied = true
+	case Analysing:
+		s.Have.Replied, s.Have.Signed, s.Change = true, true, true
 	}
+	s.Live = Want(s)
+	return s
+}
+
+// but changes a snapshot and works out its jobs again.
+func but(s Snapshot, f func(*Snapshot)) Snapshot {
+	f(&s)
 	s.Live = Want(s)
 	return s
 }
@@ -64,15 +75,43 @@ func TestTransitions(t *testing.T) {
 		{"plan submitted", at(Designing), Event{Kind: PlanSubmitted}, Designing, []JobKey{key(PlanReview)}, 0, ""},
 		{"plan approved", reviewing(), Event{Kind: PlanApproved}, Building, []JobKey{key(Tests), key(WrongAnswers), key(Build)}, 0, ""},
 		{"plan rejected", reviewing(), Event{Kind: PlanRejected}, Designing, []JobKey{key(Design)}, 0, Architect},
-		{"tests in, others not", at(Building), Event{Kind: TestsSubmitted}, Building, nil, 0, ""},
-		{"last of building: tests", lacking(func(h *Have) { h.Tests = false }), Event{Kind: TestsSubmitted}, Testing, nil, 0, ""},
+		{"tests in, others not", at(Building), Event{Kind: TestsSubmitted}, Building, []JobKey{key(CheckTests)}, 0, ""},
+		{"tests submitted last", lacking(func(h *Have) { h.Tests, h.TestsOK = false, false }), Event{Kind: TestsSubmitted}, Building, []JobKey{key(CheckTests)}, 0, ""},
+		{"last of building: tests checked", lacking(func(h *Have) { h.TestsOK = false }), Event{Kind: TestsFair}, Testing, nil, 0, ""},
+		{"unfair tests", lacking(func(h *Have) { h.TestsOK = false }), Event{Kind: TestsUnfair}, Building, []JobKey{key(Tests)}, 0, QA},
+		{"test questioned", at(Testing), Event{Kind: TestQuestioned}, Arbitration, []JobKey{key(Ruling)}, 0, ""},
+		{"ruled against impl", at(Arbitration), Event{Kind: RuledImpl}, Building, []JobKey{key(Build)}, 0, Impl},
+		{"ruled against impl and a test", at(Arbitration), Event{Kind: RuledImpl, NeedTests: true}, Building, []JobKey{key(Tests), key(Build)}, 0, Impl},
+		{"ruled against the test", at(Arbitration), Event{Kind: RuledTest}, Testing, nil, 0, ""},
+		{"ruled against the only test", at(Arbitration), Event{Kind: RuledTest, NeedTests: true}, Building, []JobKey{key(Tests)}, 0, QA},
 		{"last of building: wrong", lacking(func(h *Have) { h.Wrong = false }), Event{Kind: WrongSubmitted}, Testing, nil, 0, ""},
 		{"last of building: result", lacking(func(h *Have) { h.Result = false }), Event{Kind: ResultSubmitted}, Testing, nil, 0, ""},
 		{"bad tests", at(Testing), Event{Kind: TestsBad}, Building, []JobKey{key(Tests)}, 0, QA},
 		{"bad solution", at(Testing), Event{Kind: SolutionFailed}, Building, []JobKey{key(Build)}, 0, Impl},
 		{"tested", at(Testing), Event{Kind: TestingPassed}, Auditing, []JobKey{key(Audit), {Judge, 6}, {Judge, 7}}, 0, ""},
-		{"audit passed, judges not in", at(Auditing), Event{Kind: AuditPassed}, Auditing, nil, 0, ""},
-		{"audit failed", at(Auditing), Event{Kind: AuditFailed}, Building, []JobKey{key(Build)}, 2, Impl},
+		{"audit passed, judges not in", at(Auditing), Event{Kind: AuditPassed, Job: key(Audit)}, Auditing, nil, 0, ""},
+		{"audit failed", at(Auditing), Event{Kind: AuditFailed, Job: key(Audit)}, Building, []JobKey{key(Build)}, 2, Impl},
+		{"audit with tests", at(Auditing), Event{Kind: AuditSubmitted}, Auditing, []JobKey{AuditTests}, 0, ""},
+		{"audit void", but(at(Auditing), func(s *Snapshot) { s.Have.Audit = true }), Event{Kind: AuditVoid, Job: AuditTests}, Auditing, []JobKey{key(Audit)}, 0, Auditor},
+		{"spec changed", at(Auditing), Event{Kind: SpecChanged}, Designing, []JobKey{key(Design)}, 3, ""},
+		{"spec changed while stuck", at(Stuck), Event{Kind: SpecChanged}, Designing, []JobKey{key(Design)}, 0, ""},
+
+		{"conversation opened", Snapshot{}, Event{Kind: Opened}, Talking, nil, 0, ""},
+		{"Tyler speaks", at(Talking), Event{Kind: Spoke}, Talking, []JobKey{key(Plan)}, 0, ""},
+		{"Tyler speaks during the reading", at(CheckingSpec), Event{Kind: Spoke}, Talking, []JobKey{key(Plan)}, 1, ""},
+		{"planner answers", but(at(Talking), func(s *Snapshot) { s.Have.Replied = false }), Event{Kind: Answered}, Talking, nil, 0, ""},
+		{"planner answers, but there is more", but(at(Talking), func(s *Snapshot) { s.Have.Replied = false }), Event{Kind: Answered, More: true}, Talking, []JobKey{key(Plan)}, 0, ""},
+		{"planner thinks it is ready", but(at(Talking), func(s *Snapshot) { s.Have.Replied = false }), Event{Kind: SaidReady}, CheckingSpec, []JobKey{key(CheckSpec)}, 0, ""},
+		{"nothing unclear, not signed off", at(CheckingSpec), Event{Kind: SpecClear}, Ready, nil, 0, ""},
+		{"something unclear", at(CheckingSpec), Event{Kind: SpecUnclear}, Talking, []JobKey{key(Plan)}, 0, ""},
+		{"signed off after the reading", at(Ready), Event{Kind: SignedOff, Read: true}, HandedOff, nil, 0, ""},
+		{"signed off before the reading", at(Talking), Event{Kind: SignedOff}, CheckingSpec, []JobKey{key(CheckSpec)}, 0, ""},
+		{"nothing unclear, signed off", but(at(CheckingSpec), func(s *Snapshot) { s.Have.Signed = true }), Event{Kind: SpecClear}, HandedOff, nil, 0, ""},
+		{"a change is signed off", but(at(Ready), func(s *Snapshot) { s.Change = true }), Event{Kind: SignedOff, Read: true}, Analysing, []JobKey{key(Analyse)}, 0, ""},
+		{"changes listed", at(Analysing), Event{Kind: ChangesSubmitted}, Analysing, []JobKey{key(CheckChanges)}, 0, ""},
+		{"changes approved", but(at(Analysing), func(s *Snapshot) { s.Have.Changes = true }), Event{Kind: ChangesApproved}, HandedOff, nil, 0, ""},
+		{"changes need Tyler", but(at(Analysing), func(s *Snapshot) { s.Have.Changes = true }), Event{Kind: ChangesApproved, Ask: true}, Talking, nil, 0, ""},
+		{"changes rejected", but(at(Analysing), func(s *Snapshot) { s.Have.Changes = true }), Event{Kind: ChangesRejected}, Analysing, []JobKey{key(Analyse)}, 0, Analyst},
 		{"judge failed", at(Auditing), Event{Kind: JudgeFailed, Job: JobKey{Judge, 6}}, Building, []JobKey{key(Build)}, 2, Impl},
 		{"described", at(Describing), Event{Kind: DescSubmitted}, Describing, []JobKey{key(CheckDescription)}, 0, ""},
 		{"mismatch", at(Describing), Event{Kind: MismatchReported}, Building, []JobKey{key(Build)}, 0, Impl},
@@ -101,7 +140,7 @@ func TestTransitions(t *testing.T) {
 
 func TestAuditFinishesOnlyWithEveryJudge(t *testing.T) {
 	s := at(Auditing)
-	for i, e := range []Event{{Kind: JudgePassed, Job: JobKey{Judge, 7}}, {Kind: AuditPassed}, {Kind: JudgePassed, Job: JobKey{Judge, 6}}} {
+	for i, e := range []Event{{Kind: JudgePassed, Job: JobKey{Judge, 7}}, {Kind: AuditPassed, Job: key(Audit)}, {Kind: JudgePassed, Job: JobKey{Judge, 6}}} {
 		d, err := Next(s, e)
 		if err != nil {
 			t.Fatal(err)
@@ -125,24 +164,38 @@ func TestNewResultVoidsOldChecks(t *testing.T) {
 
 // Every event is tried in every position. Those listed are taken; all others are refused.
 func TestEveryPair(t *testing.T) {
-	building := []Kind{TestsSubmitted, WrongSubmitted, ResultSubmitted, JobFailed, JobLost, RunCancelled}
+	building := []Kind{TestsSubmitted, WrongSubmitted, ResultSubmitted, JobFailed, JobLost, RunCancelled, SpecChanged}
+	talk := []Kind{Spoke, SpecEdited, SpecSent, SignedOff, RunCancelled}
+	with := func(a []Kind, b ...Kind) []Kind { return append(slices.Clone(a), b...) }
 	positions := []struct {
 		name string
 		s    Snapshot
 		job  JobKey
 		ok   []Kind
 	}{
-		{"new", Snapshot{}, key(Design), []Kind{Created}},
-		{"designing", at(Designing), key(Design), []Kind{PlanSubmitted, JobFailed, JobLost, RunCancelled}},
-		{"reviewing", reviewing(), key(PlanReview), []Kind{PlanApproved, PlanRejected, JobFailed, JobLost, RunCancelled}},
+		{"new", Snapshot{}, key(Design), []Kind{Created, Opened}},
+		{"talking", at(Talking), key(Plan), talk},
+		{"answering", but(at(Talking), func(s *Snapshot) { s.Have.Replied = false }), key(Plan), with(talk, Answered, SaidReady, JobFailed, JobLost)},
+		{"checking the spec", at(CheckingSpec), key(CheckSpec), with(talk, SpecClear, SpecUnclear, JobFailed, JobLost)},
+		{"ready", at(Ready), key(Plan), talk},
+		{"analysing", at(Analysing), key(Analyse), []Kind{ChangesSubmitted, JobFailed, JobLost, RunCancelled}},
+		{"checking changes", but(at(Analysing), func(s *Snapshot) { s.Have.Changes = true }), key(CheckChanges), []Kind{ChangesApproved, ChangesRejected, JobFailed, JobLost, RunCancelled}},
+		{"handed off", at(HandedOff), key(Plan), nil},
+		{"stuck conversation", Snapshot{State: Stuck, Left: Talking}, key(Plan), []Kind{Retried, RunCancelled}},
+		{"designing", at(Designing), key(Design), []Kind{PlanSubmitted, JobFailed, JobLost, RunCancelled, SpecChanged}},
+		{"reviewing", reviewing(), key(PlanReview), []Kind{PlanApproved, PlanRejected, JobFailed, JobLost, RunCancelled, SpecChanged}},
+		{"checking tests", but(at(Building), func(s *Snapshot) { s.Have.Tests = true }), key(CheckTests), []Kind{TestsFair, TestsUnfair, WrongSubmitted, ResultSubmitted, JobFailed, JobLost, RunCancelled, SpecChanged}},
+		{"arbitration", at(Arbitration), key(Ruling), []Kind{RuledImpl, RuledTest, JobFailed, JobLost, RunCancelled, SpecChanged}},
+		{"audit not checked yet", but(at(Auditing), func(s *Snapshot) { s.Have.Audit = true }), AuditTests, []Kind{AuditPassed, AuditFailed, AuditVoid, JobFailed, JobLost, RunCancelled, SpecChanged}},
+		{"audit without tests", at(Auditing), key(Audit), []Kind{AuditSubmitted, AuditPassed, AuditFailed, AuditVoid, JobFailed, JobLost, RunCancelled, SpecChanged}},
 		{"building", at(Building), key(Build), building},
-		{"testing", at(Testing), key(Build), []Kind{TestsBad, SolutionFailed, TestingPassed, RunCancelled}},
-		{"auditing", at(Auditing), JobKey{Judge, 6}, []Kind{AuditPassed, AuditFailed, JudgePassed, JudgeFailed, JobFailed, JobLost, RunCancelled}},
-		{"describing", at(Describing), key(Describe), []Kind{DescSubmitted, MismatchReported, JobFailed, JobLost, RunCancelled}},
-		{"checking", checking(), key(CheckDescription), []Kind{DescApproved, DescRejected, JobFailed, JobLost, RunCancelled}},
-		{"landing", at(Landing), key(Build), []Kind{LandingPassed, LandingFailed, LandingRefused, RunCancelled}},
+		{"testing", at(Testing), key(Build), []Kind{TestsBad, SolutionFailed, TestQuestioned, TestingPassed, RunCancelled, SpecChanged}},
+		{"auditing", at(Auditing), JobKey{Judge, 6}, []Kind{AuditSubmitted, JudgePassed, JudgeFailed, JobFailed, JobLost, RunCancelled, SpecChanged}},
+		{"describing", at(Describing), key(Describe), []Kind{DescSubmitted, MismatchReported, JobFailed, JobLost, RunCancelled, SpecChanged}},
+		{"checking", checking(), key(CheckDescription), []Kind{DescApproved, DescRejected, JobFailed, JobLost, RunCancelled, SpecChanged}},
+		{"landing", at(Landing), key(Build), []Kind{LandingPassed, LandingFailed, LandingRefused, RunCancelled, SpecChanged}},
 		{"accepted", at(Accepted), key(Build), nil},
-		{"stuck", at(Stuck), key(Build), []Kind{Retried, RunCancelled}},
+		{"stuck", at(Stuck), key(Build), []Kind{Retried, RunCancelled, SpecChanged}},
 		{"withdrawn", at(Withdrawn), key(Build), nil},
 	}
 	for _, p := range positions {
@@ -195,12 +248,12 @@ func TestThirdLostWorkerCounts(t *testing.T) {
 func possible(s Snapshot) []Event {
 	ev := []Event{}
 	for _, k := range Kinds {
-		if k == RunCancelled || k == Retried {
+		if k == RunCancelled || k == Retried || k == SpecChanged || k == Opened {
 			continue
 		}
 		for _, j := range append(slices.Clone(s.Live), JobKey{}) {
-			if _, err := Next(s, Event{k, j}); err == nil {
-				ev = append(ev, Event{k, j})
+			if _, err := Next(s, Event{Kind: k, Job: j, NeedTests: s.Lost%2 == 1}); err == nil {
+				ev = append(ev, Event{Kind: k, Job: j, NeedTests: s.Lost%2 == 1})
 			}
 		}
 	}
@@ -246,10 +299,12 @@ func TestChoose(t *testing.T) {
 		{"other family", audit, []Model{a2, a1, b1}, "b1", 2},
 		{"other model", audit, []Model{a2, a1}, "a1", 3},
 		{"same model", audit, []Model{a2}, "a2", 4},
-		{"cheap impl first", Need{Duty: Build}, []Model{a1, a2}, "a2", 0},
-		{"strong impl after two", Need{Duty: Build, ImplFailed: 2}, []Model{a2, a1}, "a1", 0},
-		{"only what is there", Need{Duty: Build, ImplFailed: 4}, []Model{a2}, "a2", 0},
-		{"avoids the one that broke", Need{Duty: Build, Avoid: "a2"}, []Model{a2, a1}, "a1", 0},
+		{"strong impl", Need{Duty: Build}, []Model{a2, a1}, "a1", 0},
+		{"cheap writer", Need{Duty: Describe}, []Model{a1, a2}, "a2", 0},
+		{"same impl after one", Need{Duty: Build, ImplFailed: 1, Builder: "a1"}, []Model{a1, b1}, "a1", 0},
+		{"another impl after two", Need{Duty: Build, ImplFailed: 2, Builder: "a1"}, []Model{a1, b1}, "b1", 0},
+		{"only what is there", Need{Duty: Build, ImplFailed: 4, Builder: "a2"}, []Model{a2}, "a2", 0},
+		{"avoids the one that broke", Need{Duty: Build, Avoid: "a1"}, []Model{a1, b1}, "b1", 0},
 		{"unless it is the only one", Need{Duty: Build, Avoid: "a2"}, []Model{a2}, "a2", 0},
 	} {
 		m, level, ok := Choose(c.n, c.offer)

@@ -33,6 +33,7 @@ type Rule struct {
 // What a rule can make the agent do.
 const (
 	DoBad      = "bad"      // submit bad work, or the wrong verdict
+	DoUnfair   = "unfair"   // tests, audit: add a test that the spec does not support
 	DoFlaky    = "flaky"    // build: a solution that works only the first time
 	DoMismatch = "mismatch" // describe: say the solution's own words are wrong
 	DoSilent   = "silent"   // end without submitting
@@ -54,7 +55,7 @@ func LoadFake(path string) (*Fake, error) {
 	if err := json.Unmarshal(b, f); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	known := []string{DoBad, DoFlaky, DoMismatch, DoSilent, DoHang, DoOutage, DoCrash}
+	known := []string{DoBad, DoUnfair, DoFlaky, DoMismatch, DoSilent, DoHang, DoOutage, DoCrash}
 	for _, r := range f.Rules {
 		if !slices.Contains(known, r.Do) {
 			return nil, fmt.Errorf("%s: a rule cannot do %q; use one of %q", path, r.Do, known)
@@ -160,6 +161,24 @@ func Work(j server.Job, do string, call Call, wait func() error) error {
 		return s
 	}
 	wrong := func(string) string { return "wrong" }
+	// fair reports whether the spec really says what a test expects.
+	fair := func(t server.TestCase) bool {
+		c, err := toy.ParseTest(t.Body)
+		return err == nil && slices.ContainsFunc(tested, func(r server.Requirement) bool {
+			return r.Number == t.Requirement && slices.Contains(Cases(r.Text), c)
+		})
+	}
+	surprise := func() object {
+		return object{"requirement": tested[0].Number, "body": toy.Test{Input: Cases(tested[0].Text)[0].Input, Expected: "surprise"}}
+	}
+	textOf := func(n int) string {
+		for _, r := range tested {
+			if r.Number == n {
+				return r.Text
+			}
+		}
+		return ""
+	}
 
 	switch j.Duty {
 	case m.Design:
@@ -188,10 +207,35 @@ func Work(j server.Job, do string, call Call, wait func() error) error {
 				}
 			}
 		}
+		if do == DoUnfair && len(tested) > 0 {
+			t := surprise()
+			t["kind"] = "hidden"
+			hidden = append(hidden, t)
+		}
 		if err := must(nil, "submit_tests", object{"tests": examples}); err != nil {
 			return err
 		}
 		return must(nil, "submit_tests", object{"tests": hidden, "done": true})
+
+	case m.CheckTests:
+		aside := []server.SetAside{}
+		for _, t := range v.Tests {
+			if !bad && !fair(t) {
+				aside = append(aside, server.SetAside{Test: t.ID, Reason: "the spec does not say this"})
+			}
+		}
+		return must(nil, "submit_test_check", object{"set_aside": aside})
+
+	case m.Ruling:
+		rulings := []server.RulingOn{}
+		for _, t := range v.Tests {
+			r := server.RulingOn{Test: t.ID, Fault: "impl", Quote: textOf(t.Requirement), Reason: "the spec says so"}
+			if !fair(t) {
+				r.Fault, r.Reason = "test", "the spec says otherwise"
+			}
+			rulings = append(rulings, r)
+		}
+		return must(nil, "submit_ruling", object{"rulings": rulings})
 
 	case m.WrongAnswers:
 		answers := []object{}
@@ -223,13 +267,28 @@ func Work(j server.Job, do string, call Call, wait func() error) error {
 				tests = append(tests, object{"requirement": r.Number, "body": c})
 			}
 		}
+		if do == DoUnfair && len(tested) > 0 {
+			tests = append(tests, surprise())
+		}
 		var blind struct{ Tests []int64 }
 		if err := must(&blind, "submit_tests", object{"tests": tests}); err != nil {
 			return err
 		}
 		var sol server.SolutionView
-		if err := must(&sol, "get_solution", struct{}{}); err != nil {
-			return err
+		for {
+			if err := must(&sol, "get_solution", struct{}{}); err != nil {
+				return err
+			}
+			if !sol.Running {
+				break
+			}
+			sol = server.SolutionView{}
+			if err := wait(); err != nil {
+				return err
+			}
+		}
+		if slices.ContainsFunc(sol.OwnTests, func(t server.OwnTest) bool { return t.Usable && !t.Passed }) {
+			return must(nil, "submit_verdict", server.Verdict{Reason: "it fails my own tests"})
 		}
 		if bad {
 			return must(nil, "submit_verdict", server.Verdict{Reason: "it passed for the wrong reason", Objections: []string{"the table looks copied"}})

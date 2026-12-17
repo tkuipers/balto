@@ -213,6 +213,23 @@ func (w *work) testTheTests(f *findings) string {
 	return ""
 }
 
+// question counts the hidden tests that failed, and reports whether one has now
+// failed twice without a ruling on it.
+func question(ctx context.Context, tx pgx.Tx, w *work, f findings) (bool, error) {
+	var failed []int64
+	for _, t := range w.tests {
+		if t.Kind != "example" && f.results[t.ID].failure != "" {
+			failed = append(failed, t.ID)
+		}
+	}
+	tag, err := tx.Exec(ctx, "update tests set failed_times = failed_times + 1 where id = any($1) and not ruled", failed)
+	if err != nil || tag.RowsAffected() == 0 {
+		return false, err
+	}
+	tag, err = tx.Exec(ctx, "update tests set questioned = true where id = any($1) and not ruled and failed_times >= 2", failed)
+	return tag.RowsAffected() > 0, err
+}
+
 func (s *Server) finishRun(ctx context.Context, w *work, f findings) error {
 	return s.db.Tx(ctx, "test done "+w.Purpose, func(tx pgx.Tx) error {
 		p, err := engine.Lock(ctx, tx, w.Piece, w.Purpose == "landing")
@@ -235,6 +252,12 @@ func (s *Server) finishRun(ctx context.Context, w *work, f findings) error {
 			}
 		}
 		ev := engine.Change{Reason: f.failed, Detail: f.detail}
+		questioned := false
+		if w.Purpose == "testing" && f.failed != "" {
+			if questioned, err = question(ctx, tx, w, f); err != nil {
+				return err
+			}
+		}
 		switch {
 		case w.Purpose == "audit":
 			for _, t := range w.tests {
@@ -242,10 +265,7 @@ func (s *Server) finishRun(ctx context.Context, w *work, f findings) error {
 					return err
 				}
 			}
-			if f.failed == "" {
-				return nil
-			}
-			ev.Event.Kind = m.AuditFailed
+			return nil // what they found counts once they have been checked against the spec
 		case f.bad != "":
 			ev.Event.Kind, ev.Reason = m.TestsBad, f.bad
 		case w.Purpose == "landing" && f.failed != "":
@@ -253,6 +273,8 @@ func (s *Server) finishRun(ctx context.Context, w *work, f findings) error {
 			ev.Reason = "repeating the tests before landing: " + f.failed
 		case w.Purpose == "landing":
 			ev.Event.Kind = m.LandingPassed
+		case questioned:
+			ev.Event.Kind, ev.Reason = m.TestQuestioned, "a hidden test has failed twice; an auditor will say whether the test or the work is wrong"
 		case f.failed != "":
 			ev.Event.Kind = m.SolutionFailed
 		default:

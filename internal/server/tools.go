@@ -28,6 +28,8 @@ var toolsFor = map[m.Duty][]string{
 	m.Design:           {"get_piece", "submit_plan"},
 	m.PlanReview:       {"get_piece", "submit_plan_review"},
 	m.Tests:            {"get_piece", "submit_tests"},
+	m.CheckTests:       {"get_piece", "submit_test_check"},
+	m.Ruling:           {"get_piece", "submit_ruling"},
 	m.WrongAnswers:     {"get_piece", "submit_wrong_answers"},
 	m.Build:            {"get_piece", "run_examples", "submit_result"},
 	m.Audit:            {"get_piece", "submit_tests", "get_solution", "submit_verdict"},
@@ -38,7 +40,7 @@ var toolsFor = map[m.Duty][]string{
 
 // later lists the tools of the design that do not exist yet.
 var later = []string{"search_accepted", "get_accepted", "report_accepted", "dispute", "submit_proposal", "submit_split",
-	"request_cleanup", "pass_review", "submit_fake", "need_piece", "run_in_sandbox", "submit_ruling"}
+	"request_cleanup", "pass_review", "submit_fake", "need_piece", "run_in_sandbox"}
 
 // Word limits (starting values).
 const (
@@ -47,6 +49,7 @@ const (
 	summaryWords     = 30
 	descriptionWords = 250
 	objectionWords   = 150
+	rulingWords      = 200
 )
 
 func tooLong(what, text string, limit int) *Error {
@@ -156,6 +159,10 @@ func (c *call) run(ctx context.Context, tool string, args json.RawMessage) (any,
 		return c.submitVerdict(ctx, args)
 	case "submit_tests":
 		return c.submitTests(ctx, args)
+	case "submit_test_check":
+		return c.submitTestCheck(ctx, args)
+	case "submit_ruling":
+		return c.submitRuling(ctx, args)
 	case "submit_wrong_answers":
 		return c.submitWrongAnswers(ctx, args)
 	case "submit_result":
@@ -204,6 +211,15 @@ type TestCase struct {
 	Body        json.RawMessage `json:"body"`
 }
 
+// OwnTest is one of an auditor's own tests, and how it went.
+type OwnTest struct {
+	ID      int64  `json:"id"`
+	Usable  bool   `json:"usable"` // false if it gives different results when repeated
+	Passed  bool   `json:"passed"`
+	Failure string `json:"failure,omitempty"`
+	Got     string `json:"got,omitempty"`
+}
+
 type Objection struct {
 	ID   int64  `json:"id"`
 	Text string `json:"text"`
@@ -226,6 +242,7 @@ type PieceView struct {
 	Interface   string          `json:"interface,omitempty"`
 	Plan        *Plan           `json:"plan,omitempty"`
 	Examples    []TestCase      `json:"examples,omitempty"`
+	Tests       []TestCase      `json:"tests,omitempty"` // those to check or to rule on
 	Solution    json.RawMessage `json:"solution,omitempty"`
 	TestCounts  []TestCount     `json:"test_counts,omitempty"`
 	Description *Description    `json:"description,omitempty"`
@@ -265,6 +282,23 @@ func (c *call) getPiece(ctx context.Context) (v PieceView, err error) {
 		v.Plan = &plan
 	case m.Tests, m.WrongAnswers, m.Audit:
 		v.Interface = plan.Interface
+	case m.CheckTests:
+		v.Interface = plan.Interface
+		if v.Tests, err = c.testsToCheck(ctx); err != nil {
+			return
+		}
+	case m.Ruling:
+		v.Interface = plan.Interface
+		if err = c.tx.QueryRow(ctx, "select solution from results where id = $1", c.p.ResultID).Scan(&v.Solution); err != nil {
+			return
+		}
+		var rows pgx.Rows
+		if rows, err = c.tx.Query(ctx, "select id, kind, requirement, body from tests where piece_id = $1 and questioned order by id", c.p.ID); err != nil {
+			return
+		}
+		if v.Tests, err = pgx.CollectRows(rows, pgx.RowToStructByPos[TestCase]); err != nil {
+			return
+		}
 	case m.Judge:
 		v.Interface, v.Judge = plan.Interface, m.JudgeRequirement(c.a.Key.Slot)
 	case m.Build:
@@ -313,7 +347,7 @@ func (c *call) getPiece(ctx context.Context) (v PieceView, err error) {
 // examples returns QA's example tests, including those of a QA job that has not finished yet.
 func (c *call) examples(ctx context.Context) ([]TestCase, error) {
 	rows, err := c.tx.Query(ctx, `select t.id, t.kind, t.requirement, t.body from tests t join pieces p on p.id = t.piece_id
-		where p.id = $1 and t.kind = 'example' and t.attempt_id = coalesce(p.tests_attempt,
+		where p.id = $1 and t.kind = 'example' and t.fair is not false and t.attempt_id = coalesce(p.tests_attempt,
 			(select id from attempts where piece_id = p.id and duty = 'tests' and ended_at is null)) order by t.id`, c.p.ID)
 	if err != nil {
 		return nil, err
@@ -326,6 +360,8 @@ type SolutionView struct {
 	Solution   json.RawMessage `json:"solution"`
 	Tests      []TestCase      `json:"tests"`
 	Objections []Objection     `json:"open_objections"`
+	OwnTests   []OwnTest       `json:"own_tests,omitempty"`
+	Running    bool            `json:"own_tests_running,omitempty"`
 }
 
 func (c *call) getSolution(ctx context.Context) (v SolutionView, err error) {
@@ -343,8 +379,34 @@ func (c *call) getSolution(ctx context.Context) (v SolutionView, err error) {
 	if v.Tests, err = pgx.CollectRows(rows, pgx.RowToStructByPos[TestCase]); err != nil {
 		return
 	}
-	v.Objections, err = c.openObjections(ctx)
+	if v.Objections, err = c.openObjections(ctx); err != nil {
+		return
+	}
+	if c.a.Key.Duty == m.Audit {
+		if v.Running, err = c.running(ctx); err != nil {
+			return
+		}
+		v.OwnTests, err = c.ownTests(ctx, c.a.ID)
+	}
 	return
+}
+
+func (c *call) running(ctx context.Context) (yes bool, err error) {
+	err = c.tx.QueryRow(ctx, "select exists (select from test_runs where piece_id = $1 and purpose = 'audit' and status in ('queued', 'running'))",
+		c.p.ID).Scan(&yes)
+	return
+}
+
+// ownTests returns how an audit's own tests went on the current result.
+func (c *call) ownTests(ctx context.Context, attempt int64) ([]OwnTest, error) {
+	rows, err := c.tx.Query(ctx, `select t.id, t.valid, coalesce(o.passed, false), coalesce(o.failure, ''), coalesce(o.got, '') from tests t
+		left join test_results o on o.test_id = t.id and o.run_id = (select max(r.id) from test_runs r join test_results x on x.run_id = r.id
+			where x.test_id = t.id and r.result_id = $2)
+		where t.attempt_id = $1 and t.valid is not null order by t.id`, attempt, c.p.ResultID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[OwnTest])
 }
 
 func (c *call) openObjections(ctx context.Context) ([]Objection, error) {
@@ -668,13 +730,16 @@ func (c *call) submitVerdict(ctx context.Context, args json.RawMessage) (any, er
 	case m.CheckDescription:
 		desc, yes, no = c.p.DescID, m.DescApproved, m.DescRejected
 	}
-	evidence := in.Evidence
+	evidence, closes := in.Evidence, in.Closes
 	if evidence == nil {
 		evidence = []Evidence{}
 	}
-	if _, err := c.tx.Exec(ctx, `insert into verdicts (piece_id, attempt_id, duty, slot, passed, plan_id, result_id, description_id, evidence, reason, independence)
-		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`, c.p.ID, c.a.ID, duty, c.a.Key.Slot, in.Pass, plan, result, desc,
-		evidence, in.Reason, c.a.Independence); err != nil {
+	if closes == nil {
+		closes = []Closing{}
+	}
+	if _, err := c.tx.Exec(ctx, `insert into verdicts (piece_id, attempt_id, duty, slot, passed, plan_id, result_id, description_id, evidence, reason, independence, closes)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`, c.p.ID, c.a.ID, duty, c.a.Key.Slot, in.Pass, plan, result, desc,
+		evidence, in.Reason, c.a.Independence, closes); err != nil {
 		return nil, err
 	}
 	for _, o := range in.Objections {
@@ -682,10 +747,15 @@ func (c *call) submitVerdict(ctx context.Context, args json.RawMessage) (any, er
 			return nil, err
 		}
 	}
-	for _, o := range in.Closes {
-		if _, err := c.tx.Exec(ctx, "update objections set closed_by = $2, evidence = $3 where id = $1", o.Objection, c.a.ID, o.Evidence); err != nil {
+	if duty == m.Audit {
+		own, err := c.ownTests(ctx, c.a.ID)
+		if err != nil {
 			return nil, err
 		}
+		if slices.ContainsFunc(own, func(t OwnTest) bool { return t.Usable }) {
+			return none{}, c.apply(ctx, m.AuditSubmitted, 0, "")
+		}
+		return none{}, c.endAudit(ctx, c.a.ID)
 	}
 	if in.Pass {
 		return none{}, c.apply(ctx, yes, 0, in.Reason)
@@ -698,12 +768,9 @@ func (c *call) checkAudit(ctx context.Context, in Verdict) error {
 	if !c.a.BlindLocked {
 		return refuse("blind_tests_first", "submit your blind tests first")
 	}
-	var open bool
-	if err := c.tx.QueryRow(ctx, "select exists (select from test_runs where piece_id = $1 and purpose = 'audit' and status in ('queued', 'running'))",
-		c.p.ID).Scan(&open); err != nil {
+	if open, err := c.running(ctx); err != nil {
 		return err
-	}
-	if open {
+	} else if open {
 		return refuse("tests_running", "your tests are still running; try again shortly")
 	}
 	for _, o := range in.Objections {
@@ -729,7 +796,11 @@ func (c *call) checkAudit(ctx context.Context, in Verdict) error {
 		waiting = slices.Delete(waiting, i, i+1)
 	}
 	if !in.Pass {
-		return nil
+		own, err := c.ownTests(ctx, c.a.ID)
+		if err == nil && len(in.Objections) == 0 && !slices.ContainsFunc(own, func(t OwnTest) bool { return t.Usable && !t.Passed }) {
+			return refuse("bad_arguments", "failing a result needs an objection, or a test of your own that it fails")
+		}
+		return err
 	}
 	if len(in.Objections) > 0 {
 		return refuse("bad_arguments", "a result cannot pass with a new objection")
@@ -752,9 +823,10 @@ func (c *call) checkAudit(ctx context.Context, in Verdict) error {
 		}
 		for _, id := range e.Tests {
 			var good bool
-			if err := c.tx.QueryRow(ctx, "select exists (select from ("+engine.ActiveTests+`) t join test_results o on o.test_id = t.id and o.passed
+			if err := c.tx.QueryRow(ctx, "select exists (select from (select * from tests where attempt_id = $5 and valid union all "+engine.ActiveTests+`) t
+				join test_results o on o.test_id = t.id and o.passed
 				join test_runs r on r.id = o.run_id and r.result_id = $2 where t.id = $3 and t.requirement = $4)`,
-				c.p.ID, c.p.ResultID, id, e.Requirement).Scan(&good); err != nil {
+				c.p.ID, c.p.ResultID, id, e.Requirement, c.a.ID).Scan(&good); err != nil {
 				return err
 			}
 			if !good {

@@ -19,6 +19,12 @@ type Model struct {
 // MakerOf gives the duty whose work a checking duty judges.
 func MakerOf(d Duty) (Duty, bool) {
 	switch d {
+	case CheckSpec:
+		return Plan, true
+	case CheckChanges:
+		return Analyse, true
+	case CheckTests, Ruling:
+		return Tests, true
 	case PlanReview:
 		return Design, true
 	case Audit, Judge:
@@ -36,6 +42,7 @@ type Need struct {
 	Worked     []string // families that have worked on the piece
 	Maker      Model    // who made the work being checked
 	Avoid      string   // the model that last failed to run this job
+	Builder    string   // the model that built last
 }
 
 // Choose picks the best of the offered models. Independence runs from 1 (a
@@ -44,7 +51,7 @@ type Need struct {
 func Choose(n Need, offered []Model) (best Model, independence int, ok bool) {
 	_, checks := MakerOf(n.Duty)
 	want := Strong
-	if n.Duty == Describe || (n.Duty == Build && n.ImplFailed < 2) {
+	if n.Duty == Describe {
 		want = Cheap
 	}
 	bestScore := 0
@@ -65,6 +72,9 @@ func Choose(n Need, offered []Model) (best Model, independence int, ok bool) {
 		score := level * 2
 		if m.Strength != want {
 			score++
+		}
+		if n.Duty == Build && n.ImplFailed >= 2 && m.Name == n.Builder {
+			score += 50 // it has had its chance; let another model try
 		}
 		if m.Name == n.Avoid {
 			score += 100

@@ -180,6 +180,7 @@ type candidate struct {
 	ImplFailed              int
 	Worked                  []string
 	MakerModel, MakerFamily string
+	Builder                 string
 }
 
 // Claim gives a worker up to free jobs. It never waits for a lock, so it cannot
@@ -201,17 +202,23 @@ func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, er
 			select j.id, j.piece_id, p.run_id, j.duty, j.slot, j.ready_at, j.avoid, coalesce((p.failed->>'impl')::int, 0),
 				coalesce((select array_agg(distinct a.family) from attempts a where a.piece_id = p.id
 					and (a.outcome is null or a.outcome in ('done', 'failed', 'cancelled'))), '{}'),
-				coalesce(maker.model, ''), coalesce(maker.family, '')
+				coalesce(maker.model, ''), coalesce(maker.family, ''),
+				coalesce((select model from attempts where piece_id = p.id and duty = 'build' and outcome = 'done' order by id desc limit 1), '')
 			from jobs j
 			join pieces p on p.id = j.piece_id
-			join runs r on r.id = p.run_id and r.status = 'active'
+			join runs r on r.id = p.run_id and (r.status = 'active' or (p.kind = 'plan' and r.status <> 'cancelled'))
 			left join attempts maker on maker.id = case j.duty
+				when 'check_spec' then (select max(id) from attempts where piece_id = p.id and duty = 'plan' and outcome = 'done')
+				when 'check_changes' then (select attempt_id from change_lists where id = p.changes_id)
+				when 'check_tests' then case j.slot when 0 then p.tests_attempt else p.audit_attempt end
+				when 'ruling' then p.tests_attempt
 				when 'plan_review' then (select attempt_id from plans where id = p.plan_id)
 				when 'audit' then (select attempt_id from results where id = p.result_id)
 				when 'judge' then (select attempt_id from results where id = p.result_id)
 				when 'check_description' then (select attempt_id from descriptions where id = p.description_id) end
 			where j.status = 'ready' and j.ready_at <= $1
-			order by j.duty in ('plan_review', 'audit', 'judge', 'check_description') desc, j.ready_at, j.id
+			order by p.kind = 'plan' desc, -- Tyler is waiting
+				j.duty in ('plan_review', 'check_tests', 'ruling', 'audit', 'judge', 'check_description') desc, j.ready_at, j.id
 			limit 100`, now)
 		if err != nil {
 			return err
@@ -224,7 +231,7 @@ func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, er
 			if len(got) == free {
 				break
 			}
-			need := m.Need{Duty: c.Duty, ImplFailed: c.ImplFailed, Worked: c.Worked, Avoid: c.Avoid,
+			need := m.Need{Duty: c.Duty, ImplFailed: c.ImplFailed, Worked: c.Worked, Avoid: c.Avoid, Builder: c.Builder,
 				Maker: m.Model{Name: c.MakerModel, Family: c.MakerFamily}}
 			model, level, ok := m.Choose(need, offers[worker])
 			if !ok {
@@ -277,7 +284,8 @@ func betterElsewhere(n m.Need, level int, worker int64, offers map[int64][]m.Mod
 func (s *Server) assign(ctx context.Context, tx pgx.Tx, c candidate, worker int64, model m.Model, level int, now time.Time) (*Job, error) {
 	// Both rows are read again under a lock, since the list was read without one.
 	var ok bool
-	err := tx.QueryRow(ctx, "select status = 'active' from runs where id = $1 for share skip locked", c.Run).Scan(&ok)
+	err := tx.QueryRow(ctx, `select status = 'active' or (status <> 'cancelled' and (select kind = 'plan' from pieces where id = $2))
+		from runs where id = $1 for share skip locked`, c.Run, c.Piece).Scan(&ok)
 	if err == nil && ok {
 		err = tx.QueryRow(ctx, "select status = 'ready' from jobs where id = $1 for no key update skip locked", c.Job).Scan(&ok)
 	}
