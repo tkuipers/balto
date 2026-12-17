@@ -276,5 +276,3 @@ Every state transition is tested with scripted fake agents, at no model cost. Ca
 - solutions that try to read the tests or fake a result
 - anything from a hidden project reaching the public site or another project
 - a full disk or lost database connection
-
-**The trial** of the checks against a single agent comes before 1b ([plans/trial.md](plans/trial.md)). Splitting can only be compared once 1b exists, on work too large for one agent.

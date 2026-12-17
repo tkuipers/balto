@@ -420,8 +420,6 @@ Every state transition is tested with scripted fake agents, at no model cost. Th
    - **1c. When accepted work is wrong**: challenges, suspects, revoking and rechecks.
 
    Test runs, behaviour comparison and link finding are scripted too. Planted fakes, money limits and the merge queue wait for stage 2.
-
-   **The trial comes before 1b**: the checks, run by real agents on tasks with known answers, against one agent working alone ([plans/trial.md](plans/trial.md)). Its result decides what 1b builds.
 2. **Real agents**: Claude Code, agy, Codex and OpenRouter, with the code profile, build environments and the merge queue, on single pieces and then small trees. Includes a plain `watch` command showing live activity and the tree.
 3. **TUI**, locally and over SSH.
 4. **Web view**: the public site.
@@ -440,8 +438,7 @@ Workers on strangers' machines, controlling the swarm from the web, and training
 - **Rechecks can still be large.** A fault that really changes how something widely used behaves means auditing most of what uses it. If faults are found faster than rechecks finish, new work slows to a stop, because accuracy comes first. The Health screen shows whether the backlog is growing.
 - **Stopping early is a judgement, not a proof.** Comparing behaviour can miss a difference. Random full rechecks beyond the stopping point measure how often.
 - **The goal is downstream of every piece**, so it can stay accepted only once challenges become rare.
-- **The method is not proven.** Research supports the checking, but supports splitting work between agents only when it is large and hard ([evidence.md](evidence.md)). The trial in section 16 tests the checking before more is built.
-- **More attempts mean more chances to pass by luck**, which puts more weight on QA and the auditor.
+- **The method is not proven.** Research supports the checking, but supports splitting work between agents only when it is large and hard ([evidence.md](evidence.md)).- **More attempts mean more chances to pass by luck**, which puts more weight on QA and the auditor.
 - **Link finders miss things**, such as calls by name or through configuration. Running the whole test suite after a revocation catches some of these, not all.
 - **Injected text can still fool a model.** Structured verdicts, fresh runs and different families reduce this but do not remove it.
 - **On a single machine**, whoever controls that machine can forge any verdict made on it.
