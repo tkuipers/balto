@@ -40,7 +40,7 @@ The core is a state machine fed by a weighted queue. Each piece of work moves th
 | Architect | For every piece, either splits it (child specs and the interfaces between them) or plans it. Reviews combined work as a whole | Approve results | Strong |
 | QA | Writes tests from the spec and interface | See the plan's approach or the solution | Strong |
 | Breaker | Writes deliberately wrong answers to prove the tests work, and the fakes that test the auditor. For code, it makes small breaking changes to the finished work | See the tests it is trying to fool, or tell the auditor anything | Strong |
-| Impl | Builds from the plan, and combines finished children | See hidden tests, edit any test or check setting, decide to split, or describe its own work for others | Strong |
+| Impl | Builds from the plan, also when it finishes a piece whose children are done | See hidden tests, edit any test or check setting, decide to split, or describe its own work for others | Strong |
 | Auditor | Reads each new spec cold for gaps, and checks the analyst's list. Reviews plans. Checks that tests ask only for what the spec says. Audits results with its own tests, first blind and then aimed at the solution. Judges what code cannot test. Confirms challenges. Settles disputes | Edit QA's tests or the solution. See the solution or QA's tests before its blind tests are locked | Strong |
 | Technical writer | Describes an accepted-quality result for others, within a fixed word limit | Change the solution, or see impl's reasoning and past attempts | Cheap |
 
@@ -70,7 +70,7 @@ Even the last is a real check, because the checker starts clean and writes its b
 | State | Waiting for | Next |
 |---|---|---|
 | Designing | Architect, then a plan review | Building. Waiting on children, if split. Designing again, if the review fails |
-| Waiting on children | Every current child to be accepted | Building (impl combines them). Designing, if a child shows the split is wrong or incomplete |
+| Waiting on children | Every current child to be accepted | Designing, to finish it from the code that is now there. Also if a child shows the split is wrong or incomplete |
 | Building | Impl, QA and breaker jobs | Testing, when all are in. Arbitration, if impl disputes the plan |
 | Testing | Automatic checks and tests, on the server | Auditing. Building, on failure |
 | Auditing | Auditor, plus the architect for combined pieces | Describing. Building, on failure. Waiting on children, if a cleanup is ordered |
@@ -202,7 +202,7 @@ The same word-count check applies to specs (400), plans (600), objections (150) 
 
 ### Combining
 
-When all children are accepted, impl combines them following the plan made at the split. The combined result goes through the whole loop against the parent's own tests, which QA writes from the parent spec. Accepted children never imply an accepted parent. During the audit, the architect reviews the whole and can order a cleanup, which becomes another child. After two rounds (starting value), a further cleanup must name the rule it enforces.
+When all children are accepted, the architect plans what is left, from the code that is really there: it finishes the piece, or splits off more, up to 3 rounds (starting value). The combined result goes through the whole loop against the parent's own tests, which QA writes from the parent spec. Accepted children never imply an accepted parent. During the audit, the architect reviews the whole and can order a cleanup, which becomes another child. After two rounds (starting value), a further cleanup must name the rule it enforces.
 
 The run's goal is always judged against what Tyler said in the planning conversation, not only the requirements taken from it.
 
@@ -227,7 +227,7 @@ Impl gets a limited number of failed attempts (starting value: 5, moving to a di
 
 The swarm also stops for Tyler if the spec Tyler signed off would have to change. Changes to how the work is split do not stop the run, but are shown in the TUI.
 
-**Splitting.** A child spec must cover strictly less than its parent. Past a depth of 12 (starting value), each further split needs a second plan review. There is no hard limit.
+**Splitting.** A child spec must cover strictly less than its parent. Splits go no deeper than 12 (starting value).
 
 ## 8. Projects, dependencies and trunk
 
