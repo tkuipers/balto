@@ -35,7 +35,7 @@ A suspect piece can also be challenged. If that challenge fails, it returns to S
 
 ### Runs
 
-A run is **proposed**, **active**, **paused**, **finished** or **cancelled**. Pause gives out no new work and lets current agents finish. Stop now ends them too, without using up attempts. Cancelling keeps accepted results, and asks whether landed code that nothing calls should stay or be reverted. A proposed run may only design and review its first level.
+A run is **planning**, **active**, **paused**, **finished** or **cancelled**. Pause gives out no new work and lets current agents finish. Stop now ends them too, without using up attempts. Cancelling keeps accepted results, and asks whether landed code that nothing calls should stay or be reverted. While a run is planning, only the planner, the business analyst and the auditors who check them work on it.
 
 ### Queue
 
@@ -70,11 +70,13 @@ The worker program offers the tools over MCP. Each role gets only its own:
 | Role | Tools |
 |---|---|
 | All | `get_piece`, `search_accepted`, `get_accepted`, `report_accepted`, `dispute` |
-| Architect | `submit_proposal`, `submit_plan`, `submit_split`, `request_cleanup`, `pass_review` |
+| Planner | `get_project`, `send_message`, `update_spec`, `say_ready` |
+| Business analyst | `get_project`, `submit_changes` |
+| Architect | `submit_plan`, `submit_split`, `request_cleanup`, `pass_review` |
 | QA | `submit_tests` |
 | Breaker | `submit_wrong_answers`, `submit_fake` |
 | Impl | `run_examples`, `submit_result`, `need_piece` |
-| Auditor | `submit_plan_review`, `submit_tests`, `get_solution`, `run_in_sandbox`, `submit_verdict`, `submit_ruling` |
+| Auditor | `submit_spec_check`, `submit_change_check`, `submit_test_check`, `submit_plan_review`, `submit_tests`, `get_solution`, `run_in_sandbox`, `submit_verdict`, `submit_ruling` |
 | Technical writer | `submit_description`, `report_mismatch` |
 
 - **The server decides who is calling.** It gives each assignment a one-time token and looks up the piece, role, model and attempt from it. Nothing the worker or agent claims about these is believed.
@@ -91,9 +93,9 @@ The worker program offers the tools over MCP. Each role gets only its own:
 ### Starting
 
 - **Repository.** An existing git URL, or a new one. The server keeps its own clone and checks at the start that it can push. It never force-pushes over others' work. A failed push stops landing and appears under "Needs you".
-- **Build environment.** The architect drafts a recipe: base image, setup, build, test and check commands, and any services the tests need, such as a database. Tyler sees it at the first approval. The server builds it into an image that workers and test runners share. Services run beside the tests on a private network with no way out.
+- **Build environment.** The architect drafts a recipe: base image, setup, build, test and check commands, and any services the tests need, such as a database. Tyler sees it before signing off. The server builds it into an image that workers and test runners share. Services run beside the tests on a private network with no way out.
 - **Baseline.** Before any agent starts, the server builds the project and runs its existing checks. Failures found then are recorded, and new work must not add to them. If it does not build, no run starts.
-- **Existing code is trusted by Tyler's first approval.** Results that rely on it say so in the facts the server adds.
+- **Existing code is trusted by Tyler's sign-off.** Results that rely on it say so in the facts the server adds.
 
 ### Dependencies
 
@@ -152,11 +154,11 @@ The prompt, full output, exact model version, usage and reason for ending are ke
 **Before any TUI work, read `design-skills/tui-design/SKILL.md` and follow it.** It is a pinned copy of https://github.com/diegomarino/tui-design (commit bc81639). It is deliberately not installed as a skill; it applies to this project only. Follow its Design branch first (three concepts, then mockups of every screen in each state and size), and write TUI code only after Tyler has approved the mockups. The TUI is built in Go with Bubble Tea v2.
 
 1. **Projects**: the opening screen. Every project, hidden ones included, with its state, what it needs from Tyler, and whether the public can see it. Create, pause, archive and change settings here.
-2. **Start a run**: enter a goal, or send one from a file with `ssh host run <project> < goal.md`. The proposal shows Tyler's own words beside the numbered requirements taken from them, with anything unmatched highlighted; what the architect assumed or found unclear; the top-level pieces and how each will be checked; the house rules; and the limits. Approve, edit, or send it back with comments. `--yes` skips approval, but a fresh auditor must agree that the requirements cover the goal. Lower levels are planned later without asking.
+2. **Start a run**: the conversation with the planner on one side, and the spec as it stands on the other. The spec shows its numbered requirements, what is out of scope and what was assumed, and marks what changed since Tyler last looked. Also shown are the auditor's findings, the house rules, the build environment and the limits. Tyler can edit the spec directly, leave and come back, or sign off. For a change to a project, the analyst's list is shown too. A spec that is already written can be sent from a file with `ssh host run <project> < spec.md`; that skips the conversation, but not the auditor. `--yes` then skips the sign-off as well.
 3. **Tree**: every piece with its state, collapsible, with counts per branch, search and filters.
 4. **Piece**: spec, plan, attempts, test results, audit, description, state history, and what it uses and is used by. Report a problem with an accepted piece here.
 5. **Agents**: who is working on what, on which model and machine, with live output. Can show one project or all.
-6. **Needs you**: everything that cannot continue without Tyler, across all projects: plans to approve, stuck pieces, goal changes, limits reached, expired logins, failed pushes, no worker or model able to do a job, and no trusted auditor. Each entry says what is blocked, since when, and what can be done. If `BALTO_NOTIFY_URL` is set, the server also sends a short message such as "2 items need you", with no names or content.
+6. **Needs you**: everything that cannot continue without Tyler, across all projects: conversations waiting for a reply or a sign-off, stuck pieces, goal changes, limits reached, expired logins, failed pushes, no worker or model able to do a job, and no trusted auditor. Each entry says what is blocked, since when, and what can be done. If `BALTO_NOTIFY_URL` is set, the server also sends a short message such as "2 items need you", with no names or content.
 7. **Health**: queue lengths, whether the recheck backlog is growing, spend against limits, cost per accepted piece by model, revocations, and auditor results.
 8. **Workers and models**: each worker's status, token and projects, and the models it offers, with their family, strength and audit record. Models are set up in the worker's own configuration, not here.
 

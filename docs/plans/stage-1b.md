@@ -1,49 +1,34 @@
-# Stage 1b: from a prompt to many pieces
+# Stage 1b: from a conversation to many pieces
 
 Status: waiting for Tyler's approval. No code yet.
 
 ## What you get
 
-You give Balto a prompt instead of a spec. It asks what it needs to know, shows you a spec and a first plan, and starts once you approve. It can then split work into pieces, build them in the right order, combine them, and get itself unstuck. Agents are still fake, so it costs nothing to run.
+You work out a spec with a planner, sign it off, and Balto takes it from there: splitting it into pieces, building them in the right order, combining them, and getting itself unstuck. You can also come back and add to a project, or change work that is not finished yet. Agents are still fake, so it costs nothing to run.
 
 ```
-balto run start demo "Make a converter: small 1=I 5=V, large 50=L 100=C"
+balto plan demo                  # talk to the planner; leave and come back any time
+balto plan demo --spec           # the spec as it stands
+balto plan demo --sign-off       # you are happy with it: hand it over
+balto changes 2                  # for a change: what the analyst found
 balto needs                      # everything waiting for you
-balto run answer 1               # answer its questions, one by one
-balto run show 1                 # your words beside the spec, its assumptions, and the first pieces
-balto run approve 1              # or: balto run revise 1 "leave out the large ones"
 balto tree 1                     # every piece and its state
 ```
 
-## The planning phase
+**The planner is scripted until stage 2.** 1b builds everything around the conversation: keeping it, continuing it, the growing spec, the cold read and your sign-off. How good it is to talk to can only be judged with a real model.
 
-1. **You give a prompt**, on the command line or in a file.
-2. **The architect asks questions**, only about things that would change the result. Each comes with the answer it would choose, so you can accept that and move on.
-3. **It writes the spec**: numbered requirements, what is out of scope, and what it assumed. Each requirement names the words of yours that it comes from.
-4. **A fresh auditor compares the spec with your words**, and sends it back if something is missing or added.
-5. **The architect plans the first level**: one piece, or a split with its reason. An auditor reviews it.
-6. **You approve, or send it back with comments.** After that, the swarm works on its own.
-
-With `--yes`, it asks nothing, writes its assumptions down, and starts once the auditor agrees.
+The two flows are in design.md section 5, "From an idea to a run".
 
 ## Choices to approve
 
-1. **One approval**, covering both the spec and the first plan, rather than one for each.
-2. **At most 3 rounds of 5 questions** (starting values). After that, it must assume and say so.
-3. **Your own words are kept for good.** The finished goal is judged against them as well as against the spec.
-4. **A spec file still works**, with `--spec`. It skips the questions, but you still approve the plan.
+1. **A change to a run in progress updates that run.** Its goal gets a new version of the spec. A change to a finished project starts a new run.
+2. **In 1b, a change that touches finished work stops and tells you so.** The analyst still lists it, but carrying it out needs 1c.
+3. **The 400-word limit on specs does not apply to the one you sign off**, since a whole project will not fit. It still applies to the spec of every piece below it.
+4. **A spec you have already written can skip the conversation.** The auditor still reads it cold. Adding `--yes` skips your sign-off too.
 5. **If the fault is in a piece that is already accepted, the work stops as Stuck** and asks you. Challenging accepted work is 1c.
 6. **The three design changes you approved are built here**: the check of tests against the spec, impl starting on a strong model, and a split needing a reason.
 
-## Changes to design.md that this needs
-
-Not made yet. With your approval, I would:
-
-- add the planning phase above as a short section of its own
-- add **planning** as a run state, before **proposed**
-- add `ask_questions` and `submit_goal_check` to the tool list in R3, and `submit_test_check` for checking tests
-
-**Not in 1b:** challenges, suspects and rechecks (1c), and real agents, code projects, Git, money limits and planted fakes (stage 2).
+**Not in 1b:** changing finished work, challenges, suspects and rechecks (1c). Real agents, reading a codebase Balto did not build, Git, money limits and planted fakes (stage 2).
 
 ---
 
@@ -57,8 +42,8 @@ A solution gets two more fields. `uses` lists accepted pieces, and an input that
 
 | State | Jobs, or what it waits for | On success | On failure |
 |---|---|---|---|
-| Planning (the goal only) | `plan_goal`, then Tyler's answers if it asked, then `check_goal` | Designing | Planning |
-| Designing | `design`: a plan or a split, then `plan_review` | Building, or Waiting on children. The goal waits here until Tyler approves | Designing |
+| Planning (the goal only) | `plan`, one job for each reply, then `check_spec` | Tyler signs off. Then `analyse` and `check_changes` if it is a change. Then Designing | Planning: what was found goes into the conversation |
+| Designing | `design`: a plan or a split, then `plan_review` | Building, or Waiting on children | Designing |
 | Waiting on children | Every current child accepted | Building (impl combines) | Designing, if a child shows that the split is wrong |
 | Building | As in 1a, then `check_tests` for QA's tests | Testing | Building: `tests`, for the tests set aside |
 | Auditing | As in 1a, then `check_tests` for the auditor's own tests before they count. For combined pieces, also `pass_review` by the architect | Describing | Building, or Waiting on children if a cleanup is ordered |
@@ -69,9 +54,9 @@ A test that `check_tests` sets aside never reaches impl, and does not count as a
 
 ## New tables
 
-`questions`, `goal_checks`, `links` (declared, and found by a run), `needs` (which piece waits for which), `disputes`, `rulings`, `test_checks`. `pieces` gains a parent, a depth, the step of section 7 it has reached, and its place in the split. `runs` gains the prompt, and `projects` a priority.
+`conversations`, `messages`, `spec_checks`, `change_lists`, `links` (declared, and found by a run), `needs` (which piece waits for which), `disputes`, `rulings`, `test_checks`. `pieces` gains a parent, a depth, the step of section 7 it has reached, and its place in the split. `specs` gains who signed it off and when. `projects` gains a priority.
 
-The database refuses a child with the wrong run, two rulings on one dispute, and any change to a stored prompt.
+The database refuses a child with the wrong run, two rulings on one dispute, any change to a message once sent, and any change to a spec once signed off.
 
 ## Tasks
 
@@ -83,17 +68,17 @@ Each ends with its tests passing and a commit. I show Tyler the result after tas
 
 Tests: a test demanding something the spec never says is set aside, and impl never hears of it. An auditor's test counts only after its check.
 
-### 2. The planning phase
+### 2. The conversation
 
-`plan_goal`, questions and answers, `check_goal`, revising, approving and `--yes`. Each requirement's quoted words must appear in the prompt; the server checks that, not a model.
+The server keeps the conversation, and each planner reply is a job, so any worker can continue it. `update_spec` saves a new version each time. `check_spec` gives the auditor the spec alone, without the conversation. Signing off names the exact version that was read, so a late edit by the planner cannot slip in.
 
-Tests: an invented quote is refused. A fourth round of questions is refused. Nothing is built before approval. Sending it back keeps the earlier answers.
+Tests: the planner cannot sign off or start a build. Nothing is designed before the sign-off. Findings appear in the conversation. Signing off an old version is refused. A conversation left for a week, with the server restarted, continues where it stopped.
 
-### 3. Commands for planning
+### 3. Changing a project, and the commands
 
-`run start`, `answer`, `show`, `revise`, `approve`, and `needs`, all with `--json`.
+`analyse` and `check_changes`. The list must cover every requirement of the new spec, and account for every existing feature it touches; the server checks both. Then `plan`, `changes` and `needs`, all with `--json`.
 
-Tests: the whole planning phase through the real commands, with the server killed between every step.
+Tests: a list with a gap is refused. Work the change does not affect keeps running, and work it does affect stops without using an attempt. Throwing away finished work, or clashing with an earlier requirement, goes back to Tyler. The whole of both flows runs through the real commands, with the server killed between every step.
 
 ### 4. Splitting and combining
 
@@ -121,9 +106,9 @@ Tests: each kind of fault. Agents that always fail reach Stuck within a fixed nu
 
 ### 8. Cleanups and the goal
 
-The architect's review of combined work, cleanup pieces, and the last audit of the goal against Tyler's own words.
+The architect's review of combined work, cleanup pieces, and the last audit of the goal against what Tyler said while planning.
 
-Tests: the third cleanup without a named rule is refused. A goal that meets its spec but not the prompt fails.
+Tests: the third cleanup without a named rule is refused. A goal that meets its spec but not what Tyler said fails.
 
 ### 9. Sharing the queue, and `balto tree`
 
@@ -135,7 +120,7 @@ Tests: a blocked job is never given out. A busy project cannot starve another. C
 
 - The crash-at-every-commit test, on a tree of at least seven pieces.
 - 50 real kills, as in 1a.
-- 10,000 random runs that also split, park, dispute and cancel. After every step: no accepted piece uses anything unaccepted, no link loops exist, and nothing waits without a reason.
+- 10,000 random runs that also change the spec, split, park, dispute and cancel. After every step: no accepted piece uses anything unaccepted, no link loops exist, and nothing waits without a reason.
 - The code broken on purpose in at least ten ways, to check that the tests notice.
 
 ## Done when

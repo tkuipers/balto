@@ -35,11 +35,13 @@ The core is a state machine fed by a weighted queue. Each piece of work moves th
 
 | Role | Does | Must not | Starting model |
 |---|---|---|---|
+| Planner | Talks an idea through with Tyler until the spec is solid, and keeps the spec up to date as they talk | End the conversation, sign off, or start the build | Strong |
+| Business analyst | When a project is changed, compares the signed-off spec with what is done and in progress. Lists the features to add, change or remove, what stays, and which work in progress is affected | Change the spec, or decide how anything is built | Strong |
 | Architect | For every piece, either splits it (child specs and the interfaces between them) or plans it. Reviews combined work as a whole | Approve results | Strong |
 | QA | Writes tests from the spec and interface | See the plan's approach or the solution | Strong |
 | Breaker | Writes deliberately wrong answers to prove the tests work, and the fakes that test the auditor | See the tests it is trying to fool, or tell the auditor anything | Strong |
 | Impl | Builds from the plan, and combines finished children | See hidden tests, edit any test or check setting, decide to split, or describe its own work for others | Strong |
-| Auditor | Reviews plans. Checks that tests ask only for what the spec says. Audits results with its own tests, first blind and then aimed at the solution. Judges what code cannot test. Confirms challenges. Settles disputes | Edit QA's tests or the solution. See the solution or QA's tests before its blind tests are locked | Strong |
+| Auditor | Reads each new spec cold for gaps, and checks the analyst's list. Reviews plans. Checks that tests ask only for what the spec says. Audits results with its own tests, first blind and then aimed at the solution. Judges what code cannot test. Confirms challenges. Settles disputes | Edit QA's tests or the solution. See the solution or QA's tests before its blind tests are locked | Strong |
 | Technical writer | Describes an accepted-quality result for others, within a fixed word limit | Change the solution, or see impl's reasoning and past attempts | Cheap |
 
 Everything else (scheduling, leases, running tests, limits, recording links, counting words) is ordinary code, not an agent.
@@ -124,9 +126,32 @@ A piece in either state cannot be used, published, deployed or counted as done. 
 
 Every transition is logged with its reason and evidence. That log explains why any piece was accepted, and lets a run resume after a crash.
 
+### From an idea to a run
+
+Work starts with a conversation, not a prompt that Balto interprets alone. The planner works out *what Tyler wants*, the business analyst *what that means for what already exists*, and the architect *how to build it*.
+
+**A new project**
+
+1. **Tyler brings a rough idea, and the planner talks it through.** It asks, suggests options, points out gaps and contradictions, and says when something will not work. There is no limit on rounds.
+2. **The spec grows as they talk.** Tyler can see it at any time and change any part of it.
+3. **Tyler decides when it is solid.** The planner can say that it looks ready, but cannot end the conversation or start the build.
+4. **A fresh auditor reads the spec cold**, looking for anything unclear, missing or untestable. What it finds goes back into the conversation.
+5. **Tyler signs off.** The architect takes over, and the swarm works on its own from there.
+
+A conversation can stop and continue days later. All of it is kept, so that the finished goal can be judged against what Tyler said.
+
+**A change to a finished or in-progress project**
+
+1. The same conversation, until Tyler signs off on a spec for the change. Work in progress carries on meanwhile.
+2. **The business analyst** compares that spec with what is done and what is being built, and lists the features to add, change or remove.
+3. **A fresh auditor** checks that the list covers the whole spec and breaks nothing that was meant to stay.
+4. **The list goes to the swarm**, starting with the architect. Only the work that the change affects is stopped.
+
+The analyst does not ask Tyler, with one exception. If the change would throw away finished work, or clashes with something Tyler asked for earlier, it goes back into the conversation first.
+
 ### Runs
 
-A run is **proposed**, **active**, **paused**, **finished** or **cancelled**. Pause gives out no new work and lets current agents finish; stop now ends them too. Cancelling keeps accepted results.
+A run is **planning**, **active**, **paused**, **finished** or **cancelled**. Pause gives out no new work and lets current agents finish; stop now ends them too. Cancelling keeps accepted results.
 
 **Repairs outlive the run.** Fixing and rechecking accepted work goes on while the run that made it is paused or finished, and stops only when the project is paused. Work from a cancelled run is repaired only if something still uses it. A finished run whose goal comes into doubt is shown as "finished, goal in doubt".
 
@@ -178,7 +203,7 @@ The same word-count check applies to specs (400), plans (600), objections (150) 
 
 When all children are accepted, impl combines them following the plan made at the split. The combined result goes through the whole loop against the parent's own tests, which QA writes from the parent spec. Accepted children never imply an accepted parent. During the audit, the architect reviews the whole and can order a cleanup, which becomes another child. After two rounds (starting value), a further cleanup must name the rule it enforces.
 
-The run's goal is always judged against Tyler's original words, not only the requirements taken from them.
+The run's goal is always judged against what Tyler said in the planning conversation, not only the requirements taken from it.
 
 ### Requirements that code cannot test
 
@@ -199,7 +224,7 @@ Impl gets a limited number of failed attempts (starting value: 5, moving to a di
 
 **This cannot loop.** When attempts run out, the ruling may pick only a step below the last one used. If the fault it finds is higher up the list, it goes to step 7. Rulings on early disputes are carried out as ruled and do not move the piece down.
 
-The swarm also stops for Tyler if the original goal, or a top-level piece Tyler approved, would have to change or be removed. Adding a top-level piece does not stop the run, but is shown in the TUI. Runs started with `--yes` stop only for the goal.
+The swarm also stops for Tyler if the spec Tyler signed off would have to change. Changes to how the work is split do not stop the run, but are shown in the TUI.
 
 **Splitting.** A child spec must cover strictly less than its parent. Past a depth of 12 (starting value), each further split needs a second plan review. There is no hard limit.
 
@@ -224,7 +249,7 @@ Doubt about a model applies to every project, because the model is the same ever
 
 ### Starting a code project
 
-The project is an existing git repository or a new one. The architect drafts a build environment, which Tyler sees at the first approval. Before any agent starts, the server builds the project and records the checks that already fail. If it does not build, no run starts. Existing code is trusted by that first approval, and results that rely on it say so. Details are in R4.
+The project is an existing git repository or a new one. The architect drafts a build environment, which Tyler sees before signing off. Before any agent starts, the server builds the project and records the checks that already fail. If it does not build, no run starts. Existing code is trusted by that sign-off, and results that rely on it say so. Details are in R4.
 
 ### Dependencies
 
@@ -326,7 +351,7 @@ Passing tests is not enough to be accepted. Quality is enforced in four places:
 3. **In the audit**: a written rubric. Is the interface small and clear? Would someone else understand this? Does it follow the house rules?
 4. **When pieces are combined**: the architect reviews the whole for duplication and clashing styles, and can order a cleanup (section 6).
 
-**House rules** are one file per project, given to the architect, impl and auditor. For an existing codebase, the architect drafts it from the code and Tyler sees it with the first approval.
+**House rules** are one file per project, given to the architect, impl and auditor. For an existing codebase, the architect drafts it from the code and Tyler sees it before signing off.
 
 **Profiles** hold the automatic checks and rubric for a kind of work. Code comes first; research and writing follow.
 
@@ -416,11 +441,11 @@ Every state transition is tested with scripted fake agents, at no model cost. Th
 
 1. **State machine and queue** with fake agents and plain commands, in three parts, each tested before the next:
    - **1a. One piece, start to finish**: database, states, queue, workers and leases.
-   - **1b. Many pieces**: proposals and approval, splitting, combining, dependencies, parking and getting unstuck.
-   - **1c. When accepted work is wrong**: challenges, suspects, revoking and rechecks.
+   - **1b. Many pieces**: planning with Tyler, adding features and changing unfinished work, splitting, combining, dependencies, parking and getting unstuck.
+   - **1c. When accepted work is wrong**: challenges, suspects, revoking and rechecks. Also changing finished work, which needs them.
 
    Test runs, behaviour comparison and link finding are scripted too. Planted fakes, money limits and the merge queue wait for stage 2.
-2. **Real agents**: Claude Code, agy, Codex and OpenRouter, with the code profile, build environments and the merge queue, on single pieces and then small trees. Includes a plain `watch` command showing live activity and the tree.
+2. **Real agents**: Claude Code, agy, Codex and OpenRouter, including a real planner, and an analyst that can read a codebase Balto did not build. Adds the code profile, build environments and the merge queue. First on single pieces, then small trees. Includes a plain `watch` command showing live activity and the tree.
 3. **TUI**, locally and over SSH.
 4. **Web view**: the public site.
 5. **Scale**: Kubernetes and several machines.
@@ -432,13 +457,14 @@ Workers on strangers' machines, controlling the swarm from the web, and training
 
 ## 18. Known risks
 
-- **A wrong top-level spec** makes the whole swarm accurately solve the wrong problem. Hence the one approval at the start, and judging the goal against Tyler's original words.
+- **A wrong top-level spec** makes the whole swarm accurately solve the wrong problem. Hence the planning conversation, Tyler's sign-off, and judging the goal against what Tyler said.
 - **Shared blind spots**: if all models misread a requirement the same way, every role can agree and be wrong. This is likelier when only one family is connected.
 - **Cost per piece** is high: ten agent runs even when nothing fails (design, plan review, QA, test check, breaker, impl, audit, check of the audit's tests, description, description check). Pieces that are too small are wasteful.
 - **Rechecks can still be large.** A fault that really changes how something widely used behaves means auditing most of what uses it. If faults are found faster than rechecks finish, new work slows to a stop, because accuracy comes first. The Health screen shows whether the backlog is growing.
 - **Stopping early is a judgement, not a proof.** Comparing behaviour can miss a difference. Random full rechecks beyond the stopping point measure how often.
 - **The goal is downstream of every piece**, so it can stay accepted only once challenges become rare.
-- **The method is not proven.** Research supports the checking, but supports splitting work between agents only when it is large and hard ([evidence.md](evidence.md)).- **More attempts mean more chances to pass by luck**, which puts more weight on QA and the auditor.
+- **The method is not proven.** Research supports the checking, but supports splitting work between agents only when it is large and hard ([evidence.md](evidence.md)).
+- **More attempts mean more chances to pass by luck**, which puts more weight on QA and the auditor.
 - **Link finders miss things**, such as calls by name or through configuration. Running the whole test suite after a revocation catches some of these, not all.
 - **Injected text can still fool a model.** Structured verdicts, fresh runs and different families reduce this but do not remove it.
 - **On a single machine**, whoever controls that machine can forge any verdict made on it.
