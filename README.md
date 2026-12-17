@@ -4,7 +4,7 @@ An autonomous agent swarm harness. It takes a goal of any size, splits it into p
 
 Named after the sled dog of the 1925 serum run.
 
-Status: stage 1a of the build. One piece goes from a spec to Accepted with fake agents, which call no model and cost nothing. The design is in [docs/design.md](docs/design.md).
+Status: stage 1b, tasks 1 to 3. You talk a spec through with a planner and sign it off, and Balto builds it as one piece, up to Accepted. The agents are fake: they call no model and cost nothing. The design is in [docs/design.md](docs/design.md).
 
 ## Try it
 
@@ -20,12 +20,22 @@ export BALTO_WORKER_TOKEN=$(./balto worker add laptop)
 
 # in a third
 ./balto project create demo
-./balto run start demo examples/spec.json
-./balto status
-./balto piece 1
+./balto plan demo
 ```
 
-The fake agents solve a spec whose requirements list their cases as `input=output`. `examples/scenario.json` makes the first build wrong and the second unreliable, so that you can see both get caught. A rule's `do` is one of `bad`, `flaky`, `mismatch`, `silent`, `hang`, `outage` or `crash`.
+Until stage 2 the planner is a script. It understands:
+
+| Say | What happens |
+|---|---|
+| `small numbers: 1=I 5=V` | A requirement, with its cases. It objects if a case contradicts an earlier one |
+| `judged: is easy to read` | A requirement that no test can check |
+| `drop 5` | Drops the requirements that mention 5 |
+| `title: Roman numerals` | Names it |
+| `that's all` | It calls in an auditor to read the spec cold. The word "some" or "etc" is enough to be sent back |
+
+Then `/sign-off`, and follow the work with `./balto status` and `./balto piece 2`. Run `./balto plan demo` again to add something or change it, and `./balto changes demo` to see what the analyst made of it. A finished requirement cannot be changed yet; that is stage 1c.
+
+`examples/scenario.json` makes the first build wrong and the second unreliable, so that you can see both get caught. A rule's `do` is one of `bad`, `unfair`, `flaky`, `mismatch`, `silent`, `hang`, `outage` or `crash`. To skip the conversation, use `./balto plan demo --from examples/spec.json`.
 
 ## Tests
 

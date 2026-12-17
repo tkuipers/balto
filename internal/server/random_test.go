@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"balto/internal/engine"
 	m "balto/internal/machine"
 	"balto/internal/server"
@@ -79,6 +81,7 @@ type sim struct {
 	workers    []*simWorker
 	old        []*agent // agents whose worker died or whose job is over
 	run, piece int64
+	name       string // of its project
 	paused     bool
 	seen       int64   // the last transition that check has looked at
 	state      m.State // and the state it found
@@ -196,8 +199,10 @@ func (s *sim) step() {
 			w.silent = false
 			s.login(w)
 		}
-	case x < 98:
+	case x < 97:
 		s.restart()
+	case x < 98:
+		s.tyler()
 	default:
 		action := "resume"
 		if !s.paused && r.IntN(4) > 0 {
@@ -209,6 +214,25 @@ func (s *sim) step() {
 			s.must(err, action)
 			s.paused = !s.paused
 		}
+	}
+}
+
+// tyler talks to the planner about the run in progress, and signs off when asked to.
+func (s *sim) tyler() {
+	_, err := s.OpenConversation(ctx, server.OpenRequest{Project: s.name, Run: s.run})
+	if c := code(err); c == "not_found" { // the run is over
+		return
+	} else if c != "already_open" {
+		s.must(err, "open conversation")
+	}
+	c, err := s.Conversation(ctx, s.name)
+	s.must(err, "conversation")
+	switch {
+	case c.State == m.Ready:
+		s.must(s.SignOff(ctx, s.name, c.Draft.Version), "sign off")
+	case c.State == m.Stuck || c.Waiting == "you":
+		n := s.rnd.IntN(1000)
+		s.must(s.Say(ctx, s.name, fmt.Sprintf("more: n%d=m%d; that's all", n, n)), "say")
 	}
 }
 
@@ -264,6 +288,7 @@ func (s *sim) look() m.State {
 	s.must(err, "lock")
 	st := p.Snap.State
 	var runs int
+	s.lookAtPlan(tx)
 	s.must(tx.QueryRow(ctx, "select count(*) from test_runs where piece_id = $1 and purpose <> 'audit' and status in ('queued', 'running')",
 		s.piece).Scan(&runs), "runs")
 	want := m.Want(p.Snap)
@@ -290,6 +315,30 @@ func (s *sim) look() m.State {
 }
 
 var steps atomic.Int64
+
+// lookAtPlan checks the conversation, if there is one.
+func (s *sim) lookAtPlan(tx pgx.Tx) {
+	var id int64
+	err := tx.QueryRow(ctx, "select c.piece_id from conversations c join projects p on p.id = c.project_id where p.name = $1 order by 1 desc limit 1", s.name).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return
+	}
+	s.must(err, "conversation")
+	p, err := engine.Lock(ctx, tx, id, false)
+	s.must(err, "lock conversation")
+	want := m.Want(p.Snap)
+	if len(want) != len(p.Snap.Live) {
+		s.Fatalf("seed %d: a %s conversation has jobs %v but needs %v", s.seed, p.Snap.State, p.Snap.Live, want)
+	}
+	if p.Snap.State != m.HandedOff {
+		return
+	}
+	var unsigned bool
+	s.must(tx.QueryRow(ctx, "select signed_at is null from specs where id = $1", p.PinnedSpec).Scan(&unsigned), "signed")
+	if unsigned {
+		s.Fatalf("seed %d: work was handed over without a sign-off", s.seed)
+	}
+}
 
 func (s *sim) play() m.State {
 	retried := false
@@ -335,7 +384,6 @@ func TestRandomRuns(t *testing.T) {
 			t.Run(fmt.Sprint(lane), func(t *testing.T) {
 				t.Parallel()
 				r := newRig(t)
-				r.CreateProject(ctx, "p")
 				var workers []*simWorker
 				for i := range 3 {
 					token, err := r.AddWorker(ctx, fmt.Sprint("w", i))
@@ -343,14 +391,17 @@ func TestRandomRuns(t *testing.T) {
 					workers = append(workers, &simWorker{token: token})
 				}
 				for n := lane; n < total; n += lanes {
-					s := &sim{rig: r, seed: first + uint64(n), workers: workers}
+					s := &sim{rig: r, seed: first + uint64(n), workers: workers, name: fmt.Sprint("p", n)}
+					if _, err := r.CreateProject(ctx, s.name); err != nil {
+						t.Fatal(err)
+					}
 					s.rnd = rand.New(rand.NewPCG(s.seed, 7))
 					for _, w := range workers {
 						w.agents, w.silent = nil, false
 						s.login(w)
 					}
 					var err error
-					s.run, s.piece, err = r.StartRun(ctx, "p", spec)
+					s.run, s.piece, err = r.StartRun(ctx, s.name, spec)
 					s.must(err, "start")
 					c, _ := ended.LoadOrStore(s.play(), &atomic.Int64{})
 					c.(*atomic.Int64).Add(1)

@@ -138,6 +138,9 @@ func Work(j server.Job, do string, call Call, wait func() error) error {
 	if err := must(&v, "get_piece", struct{}{}); err != nil {
 		return err
 	}
+	if slices.Contains(m.PlanDuties, j.Duty) {
+		return fakePlan(j, do, v, must)
+	}
 	bad := do == DoBad
 	type object = map[string]any
 	right := toy.Solution{Table: map[string]string{}}

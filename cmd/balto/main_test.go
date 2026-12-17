@@ -129,7 +129,6 @@ func TestCommandsSurviveKills(t *testing.T) {
 	work := c.process("worker", "--config", c.write("worker.json", map[string]any{
 		"server": "http://" + addr, "token": token, "slots": 4, "think_ms": 50,
 		"models": []map[string]string{{"name": "a1", "family": "a", "strength": "cheap"}, {"name": "b1", "family": "b", "strength": "strong"}}}))
-	c.do("project", "create", "demo")
 	spec := c.write("spec.json", map[string]any{"title": "Double", "requirements": []map[string]any{
 		{"text": "doubles 1=2 2=4"}, {"text": "is clear", "judged": true}}})
 
@@ -141,12 +140,26 @@ func TestCommandsSurviveKills(t *testing.T) {
 		return d
 	}
 	pieces := []int64{}
-	start := func() {
-		var run, piece int64
-		if _, err := fmt.Sscanf(c.do("run", "start", "demo", spec), "run %d, piece %d", &run, &piece); err != nil {
+	started := 0
+	start := func() { // each in a project of its own, so that none is a change to another
+		started++
+		name := fmt.Sprint("demo", started)
+		c.do("project", "create", name)
+		c.do("plan", name, "--from", spec, "--yes")
+	}
+	goals := func() (ids []int64) {
+		var st server.Status
+		if err := json.Unmarshal([]byte(c.do("status", "--json")), &st); err != nil {
 			t.Fatal(err)
 		}
-		pieces = append(pieces, piece)
+		for _, p := range st.Pieces {
+			if !strings.HasPrefix(p.Title, "planning: ") {
+				ids = append(ids, p.Piece)
+			} else if p.State == "stuck" {
+				c.do("piece", "retry", fmt.Sprint(p.Piece))
+			}
+		}
+		return
 	}
 	for k := range kills {
 		if k%5 == 0 {
@@ -158,6 +171,11 @@ func TestCommandsSurviveKills(t *testing.T) {
 		p.start()
 	}
 	start()
+	for end := time.Now().Add(4 * time.Minute); len(pieces) < started; time.Sleep(300 * time.Millisecond) {
+		if pieces = goals(); time.Now().After(end) {
+			t.Fatalf("%d of %d conversations were handed over", len(pieces), started)
+		}
+	}
 	for _, id := range pieces {
 		for end := time.Now().Add(4 * time.Minute); ; time.Sleep(300 * time.Millisecond) {
 			d := state(id)
@@ -184,6 +202,91 @@ func TestCommandsSurviveKills(t *testing.T) {
 	}
 }
 
+// Both ways of planning, through the commands, with the server killed before every one.
+func TestPlanningSurvivesKills(t *testing.T) {
+	c := newCLI(t)
+	addr := freePort(t)
+	serve := c.process("serve", "--listen", addr)
+	token := c.do("worker", "add", "laptop")
+	c.process("worker", "--config", c.write("worker.json", map[string]any{
+		"server": "http://" + addr, "token": token, "slots": 4,
+		"models": []map[string]string{{"name": "a1", "family": "a", "strength": "cheap"}, {"name": "b1", "family": "b", "strength": "strong"}}}))
+	do := func(args ...string) string {
+		t.Helper()
+		serve.kill()
+		serve.start()
+		return c.do(args...)
+	}
+	expect := func(out string, words ...string) {
+		t.Helper()
+		for _, w := range words {
+			if !strings.Contains(out, w) {
+				t.Fatalf("%q is missing from:\n%s", w, out)
+			}
+		}
+	}
+	waitFor := func(words string, args ...string) {
+		t.Helper()
+		for end := time.Now().Add(time.Minute); !strings.Contains(c.do(args...), words); time.Sleep(200 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("%v never showed %q:\n%s", args, words, c.do(args...))
+			}
+		}
+	}
+
+	do("project", "create", "demo")
+	expect(do("plan", "demo", "--say", "a converter please"), "planner", "cases")
+	expect(do("plan", "demo", "--say", "small: 1=I 5=V"), "Added that")
+	expect(do("needs"), "waiting for your reply")
+	expect(do("plan", "demo", "--say", "judged: is easy to read; that's all"), "ready")
+	expect(do("plan", "demo", "--spec"), "1. small: 1=I 5=V", "2. is easy to read", "found nothing unclear")
+	if out, err := c.try("plan", "demo", "--sign-off", "--version", "1"); err == nil {
+		t.Fatalf("signed off an old version: %s", out)
+	}
+	do("plan", "demo", "--sign-off", "--version", "2")
+	waitFor("accepted", "status")
+
+	// A change to the finished project.
+	expect(do("plan", "demo", "--say", "large: 50=L; that's all"), "ready")
+	do("plan", "demo", "--sign-off", "--version", "1")
+	waitFor("add", "changes", "demo")
+	expect(do("changes", "demo"), "add", "keep")
+	waitFor("You signed this off", "plan", "demo", "--spec")
+	waitFor("run 2", "status")
+	for end := time.Now().Add(time.Minute); strings.Count(c.do("status"), "accepted") != 2; time.Sleep(200 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal(c.do("status"))
+		}
+	}
+	expect(do("needs"), "Nothing needs you")
+}
+
+// The conversation as it is typed.
+func TestTalking(t *testing.T) {
+	c := newCLI(t)
+	addr := freePort(t)
+	c.process("serve", "--listen", addr)
+	token := c.do("worker", "add", "laptop")
+	c.process("worker", "--config", c.write("worker.json", map[string]any{
+		"server": "http://" + addr, "token": token, "models": []map[string]string{{"name": "a1", "family": "a", "strength": "strong"}}}))
+	c.do("project", "create", "demo")
+	typed := func(lines ...string) string {
+		cmd := exec.Command(c.bin, "plan", "demo")
+		cmd.Env, cmd.Stdin = c.env, strings.NewReader(strings.Join(lines, "\n")+"\n")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return string(out)
+	}
+	if out := typed("small: 1=I", "/spec", "/leave"); !strings.Contains(out, "What do you want") || !strings.Contains(out, "version 1, by the planner") || !strings.Contains(out, "Continue any time") {
+		t.Fatal(out)
+	}
+	if out := typed("that's all", "/sign-off", "n", "/sign-off", "y"); !strings.Contains(out, "     you  small: 1=I") || !strings.Contains(out, "found nothing unclear") || !strings.Contains(out, "This conversation is over") {
+		t.Fatal(out)
+	}
+}
+
 func TestRefusals(t *testing.T) {
 	if _, err := listenLocal("0.0.0.0:0"); err == nil {
 		t.Error("listened on every address")
@@ -196,7 +299,7 @@ func TestRefusals(t *testing.T) {
 	if _, err := listenSocket(filepath.Join(dir, "s")); err == nil {
 		t.Error("opened a socket in a folder that others can enter")
 	}
-	for _, args := range [][]string{nil, {"nonsense"}, {"run", "start", "p"}, {"piece"}, {"worker"}} {
+	for _, args := range [][]string{nil, {"nonsense"}, {"run", "pause"}, {"piece"}, {"worker"}, {"plan"}, {"changes"}} {
 		if err := run(context.Background(), args, os.Stdout); err != errUsage {
 			t.Errorf("%v: %v", args, err)
 		}

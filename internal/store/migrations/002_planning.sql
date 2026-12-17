@@ -35,6 +35,8 @@ create table rulings (
   primary key (attempt_id, test_id)
 );
 
+alter table attempts add column seen bigint not null default 0; -- the last message this planner reply took into account
+
 alter table specs
   add column assumptions text[] not null default '{}',
   add column author text not null default 'tyler' check (author in ('tyler', 'planner', 'server')),

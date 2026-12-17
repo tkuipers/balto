@@ -25,6 +25,10 @@ type Answer struct {
 
 // toolsFor lists what each duty may call.
 var toolsFor = map[m.Duty][]string{
+	m.Plan:             {"get_piece", "get_project", "update_spec", "send_message", "say_ready"},
+	m.CheckSpec:        {"get_piece", "submit_spec_check"},
+	m.Analyse:          {"get_piece", "get_project", "submit_changes"},
+	m.CheckChanges:     {"get_piece", "submit_change_check"},
 	m.Design:           {"get_piece", "submit_plan"},
 	m.PlanReview:       {"get_piece", "submit_plan_review"},
 	m.Tests:            {"get_piece", "submit_tests"},
@@ -39,7 +43,7 @@ var toolsFor = map[m.Duty][]string{
 }
 
 // later lists the tools of the design that do not exist yet.
-var later = []string{"search_accepted", "get_accepted", "report_accepted", "dispute", "submit_proposal", "submit_split",
+var later = []string{"search_accepted", "get_accepted", "report_accepted", "dispute", "submit_split",
 	"request_cleanup", "pass_review", "submit_fake", "need_piece", "run_in_sandbox"}
 
 // Word limits (starting values).
@@ -89,7 +93,8 @@ func (s *Server) Tool(ctx context.Context, session, token, callID, tool string, 
 		if err != nil {
 			return err
 		}
-		p, err := engine.Lock(ctx, tx, a.Piece, false)
+		// These two can hand work to the swarm, which changes other pieces of the project.
+		p, err := engine.Lock(ctx, tx, a.Piece, a.Key.Duty == m.CheckSpec || a.Key.Duty == m.CheckChanges)
 		if err != nil {
 			return err
 		}
@@ -147,6 +152,18 @@ func (c *call) run(ctx context.Context, tool string, args json.RawMessage) (any,
 		args = json.RawMessage("{}")
 	}
 	switch tool {
+	case "get_project":
+		return c.s.features(ctx, c.tx, c.p.ProjectID)
+	case "update_spec":
+		return c.updateSpec(ctx, args)
+	case "send_message", "say_ready":
+		return c.reply(ctx, args, tool == "say_ready")
+	case "submit_spec_check":
+		return c.submitSpecCheck(ctx, args)
+	case "submit_changes":
+		return c.submitChanges(ctx, args)
+	case "submit_change_check":
+		return c.submitChangeCheck(ctx, args)
 	case "get_piece":
 		return c.getPiece(ctx)
 	case "get_solution":
@@ -196,6 +213,7 @@ type Spec struct {
 	Title        string        `json:"title"`
 	Requirements []Requirement `json:"requirements"`
 	OutOfScope   string        `json:"out_of_scope,omitempty"`
+	Assumptions  []string      `json:"assumptions,omitempty"`
 }
 
 type Plan struct {
@@ -247,10 +265,17 @@ type PieceView struct {
 	TestCounts  []TestCount     `json:"test_counts,omitempty"`
 	Description *Description    `json:"description,omitempty"`
 	Failures    []string        `json:"earlier_failures,omitempty"`
+
+	// For a conversation.
+	Version  int         `json:"spec_version,omitempty"`
+	Messages []Message   `json:"messages,omitempty"`
+	Answered int64       `json:"answered_up_to,omitempty"` // messages after this one still need an answer
+	Existing []Feature   `json:"existing,omitempty"`
+	Changes  *ChangeList `json:"changes,omitempty"`
 }
 
 func (s *Server) spec(ctx context.Context, tx pgx.Tx, id int64) (sp Spec, err error) {
-	if err = tx.QueryRow(ctx, "select title, out_of_scope from specs where id = $1", id).Scan(&sp.Title, &sp.OutOfScope); err != nil {
+	if err = tx.QueryRow(ctx, "select title, out_of_scope, assumptions from specs where id = $1", id).Scan(&sp.Title, &sp.OutOfScope, &sp.Assumptions); err != nil {
 		return
 	}
 	rows, err := tx.Query(ctx, "select number, text, judged from requirements where spec_id = $1 order by number", id)
@@ -262,6 +287,9 @@ func (s *Server) spec(ctx context.Context, tx pgx.Tx, id int64) (sp Spec, err er
 }
 
 func (c *call) getPiece(ctx context.Context) (v PieceView, err error) {
+	if c.p.Kind == "plan" {
+		return c.getConversation(ctx)
+	}
 	if v.Spec, err = c.s.spec(ctx, c.tx, c.p.SpecID); err != nil {
 		return
 	}

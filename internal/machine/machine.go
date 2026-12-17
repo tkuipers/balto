@@ -375,7 +375,7 @@ func Next(s Snapshot, e Event) (Decision, error) {
 			a.State = Analysing
 		}
 	}
-	open := s.State == Talking || s.State == CheckingSpec || s.State == Ready
+	open := s.State == Talking || s.State == CheckingSpec || s.State == Ready || (s.State == Stuck && s.Left.Planning())
 
 	switch e.Kind {
 	case Opened:
@@ -387,7 +387,9 @@ func Next(s Snapshot, e Event) (Decision, error) {
 		if !open {
 			return refuse()
 		}
-		h.Signed = false
+		if h.Signed = false; s.State == Stuck { // Tyler has stepped in, so everybody may try again
+			h.Changes, a.Left, a.Failed, a.Lost = false, "", map[Role]int{}, 0
+		}
 		switch {
 		case e.Kind == Spoke:
 			a.State, h.Replied = Talking, false

@@ -26,7 +26,16 @@ const usage = `Usage:
   balto worker revoke NAME                  cancel a worker's token
   balto worker --config FILE                run a worker
   balto project create NAME
-  balto run start PROJECT SPEC.json         start work on a spec
+  balto plan PROJECT                        talk to the planner; leave and come back any time
+  balto plan PROJECT --say TEXT             say one thing, and wait for the answer
+  balto plan PROJECT --spec [--json]        the spec as it stands
+  balto plan PROJECT --set-spec FILE        replace it with your own version
+  balto plan PROJECT --sign-off             sign it off, and hand it over
+  balto plan PROJECT --from FILE [--yes]    start from a spec that is already written
+  balto plan PROJECT --run N | --new        which run to change, if several are in progress
+  balto plan PROJECT --abandon
+  balto changes PROJECT [--json]            what the analyst made of your last change
+  balto needs [--json]                      everything waiting for you
   balto run pause|resume|stop|cancel RUN
   balto status [--json]
   balto piece ID [--json]                   one piece and everything that happened to it
@@ -90,8 +99,14 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return errUsage
 		}
 		return op(ctx, "/op/project/create", server.NameRequest{Name: args[1]}, &server.IDReply{})
+	case "plan":
+		return plan(ctx, args, stdin, out)
+	case "changes":
+		return changes(ctx, args, out)
+	case "needs":
+		return needs(ctx, args, out)
 	case "run":
-		return runCommand(ctx, args, out)
+		return runCommand(ctx, args)
 	case "status":
 		return status(ctx, args, out)
 	case "piece":
@@ -126,19 +141,7 @@ func readJSON(path string, v any) error {
 	return nil
 }
 
-func runCommand(ctx context.Context, args []string, out io.Writer) error {
-	if len(args) == 3 && args[0] == "start" {
-		q := server.StartRequest{Project: args[1]}
-		if err := readJSON(args[2], &q.Spec); err != nil {
-			return err
-		}
-		var r server.StartReply
-		if err := op(ctx, "/op/run/start", q, &r); err != nil {
-			return err
-		}
-		fmt.Fprintf(out, "run %d, piece %d\n", r.Run, r.Piece)
-		return nil
-	}
+func runCommand(ctx context.Context, args []string) error {
 	if len(args) != 2 {
 		return errUsage
 	}
@@ -243,8 +246,12 @@ func piece(ctx context.Context, args []string, out io.Writer) error {
 	fmt.Fprintf(out, "piece %d: %s\n%s (run %d, %s)\n\n", d.ID, clean(d.Spec.Title), d.State, d.Run, d.RunStatus)
 	for _, r := range d.Spec.Requirements {
 		how := ""
-		if d.Facts != nil && r.Number <= len(d.Facts.Requirements) {
-			how = "  [" + d.Facts.Requirements[r.Number-1].How + "]"
+		if d.Facts != nil {
+			for _, f := range d.Facts.Requirements {
+				if f.Number == r.Number {
+					how = "  [" + f.How + "]"
+				}
+			}
 		}
 		fmt.Fprintf(out, "  %d. %s%s\n", r.Number, clean(r.Text), how)
 	}

@@ -1,6 +1,6 @@
 # Stage 1b: from a conversation to many pieces
 
-Status: approved by Tyler on 2026-12-17. Being built.
+Status: approved by Tyler on 2026-12-17. Tasks 1 to 3 are built.
 
 ## What you get
 
@@ -10,7 +10,7 @@ You work out a spec with a planner, sign it off, and Balto takes it from there: 
 balto plan demo                  # talk to the planner; leave and come back any time
 balto plan demo --spec           # the spec as it stands
 balto plan demo --sign-off       # you are happy with it: hand it over
-balto changes 2                  # for a change: what the analyst found
+balto changes demo               # for a change: what the analyst found
 balto needs                      # everything waiting for you
 balto tree 1                     # every piece and its state
 ```

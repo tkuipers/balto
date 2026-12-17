@@ -53,15 +53,19 @@ type (
 
 // Requests and replies of the operator's commands.
 type (
-	NameRequest  struct{ Name string }
-	TokenReply   struct{ Token string }
-	IDReply      struct{ ID int64 }
-	StartRequest struct {
+	NameRequest struct{ Name string }
+	TokenReply  struct{ Token string }
+	IDReply     struct{ ID int64 }
+	OpenReply   struct{ Opened bool }
+	TalkRequest struct {
 		Project string
-		Spec    Spec
+		Text    string
+		Spec    *Spec
+		Version int
 	}
-	StartReply struct{ Run, Piece int64 }
-	RunRequest struct {
+	VersionReply struct{ Version int }
+	NeedsReply   struct{ Needs []Need }
+	RunRequest   struct {
 		Run    int64
 		Action string
 	}
@@ -152,9 +156,28 @@ func (s *Server) OperatorHandler() http.Handler {
 		return TokenReply{t}, err
 	})
 	handle(mux, "/op/worker/revoke", named(s.RevokeWorker))
-	handle(mux, "/op/run/start", func(r *http.Request, q StartRequest) (StartReply, error) {
-		run, piece, err := s.StartRun(r.Context(), q.Project, q.Spec)
-		return StartReply{run, piece}, err
+	handle(mux, "/op/plan/open", func(r *http.Request, q OpenRequest) (OpenReply, error) {
+		opened, err := s.OpenConversation(r.Context(), q)
+		return OpenReply{opened}, err
+	})
+	handle(mux, "/op/plan/show", func(r *http.Request, q NameRequest) (Conversation, error) { return s.Conversation(r.Context(), q.Name) })
+	handle(mux, "/op/plan/say", func(r *http.Request, q TalkRequest) (Empty, error) {
+		return Empty{}, s.Say(r.Context(), q.Project, q.Text)
+	})
+	handle(mux, "/op/plan/edit", func(r *http.Request, q TalkRequest) (VersionReply, error) {
+		if q.Spec == nil {
+			return VersionReply{}, refuse("bad_request", "there is no spec in this request")
+		}
+		v, err := s.EditSpec(r.Context(), q.Project, *q.Spec)
+		return VersionReply{v}, err
+	})
+	handle(mux, "/op/plan/signoff", func(r *http.Request, q TalkRequest) (Empty, error) {
+		return Empty{}, s.SignOff(r.Context(), q.Project, q.Version)
+	})
+	handle(mux, "/op/plan/abandon", named(s.Abandon))
+	handle(mux, "/op/needs", func(r *http.Request, _ Empty) (NeedsReply, error) {
+		n, err := s.Needs(r.Context())
+		return NeedsReply{n}, err
 	})
 	handle(mux, "/op/run/set", func(r *http.Request, q RunRequest) (Empty, error) {
 		return Empty{}, s.SetRun(r.Context(), q.Run, q.Action)

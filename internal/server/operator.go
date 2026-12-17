@@ -81,19 +81,13 @@ func (s *Server) stopAll(ctx context.Context, attempts []int64, reason string) e
 	return nil
 }
 
-// StartRun starts work on one piece. Requirements are numbered in the order given.
+// StartRun starts work on a spec at once, without a conversation. Only tests use it.
 func (s *Server) StartRun(ctx context.Context, project string, spec Spec) (run, piece int64, err error) {
-	text := spec.Title + " " + spec.OutOfScope
-	if strings.TrimSpace(spec.Title) == "" || len(spec.Requirements) == 0 {
-		return 0, 0, refuse("bad_spec", "a spec needs a title and at least one requirement")
+	if e := checkSpec(spec); e != nil {
+		return 0, 0, e
 	}
-	for i, r := range spec.Requirements {
-		if strings.TrimSpace(r.Text) == "" {
-			return 0, 0, refuse("bad_spec", "requirement %d is empty", i+1)
-		}
-		if r.Number != 0 && r.Number != i+1 {
-			return 0, 0, refuse("bad_spec", "requirements are numbered in order; leave the numbers out")
-		}
+	text := spec.Title + " " + spec.OutOfScope
+	for _, r := range spec.Requirements {
 		text += " " + r.Text
 	}
 	if e := tooLong("the spec", text, specWords); e != nil {
@@ -108,24 +102,8 @@ func (s *Server) StartRun(ctx context.Context, project string, spec Spec) (run, 
 		} else if err != nil {
 			return err
 		}
-		if err := tx.QueryRow(ctx, "insert into pieces (run_id, created_at) values ($1, $2) returning id", run, now).Scan(&piece); err != nil {
-			return err
-		}
-		var id int64
-		if err := tx.QueryRow(ctx, "insert into specs (piece_id, version, title, out_of_scope) values ($1, 1, $2, $3) returning id",
-			piece, spec.Title, spec.OutOfScope).Scan(&id); err != nil {
-			return err
-		}
-		for i, r := range spec.Requirements {
-			if _, err := tx.Exec(ctx, "insert into requirements values ($1, $2, $3, $4)", id, i+1, r.Text, r.Judged); err != nil {
-				return err
-			}
-		}
-		p, err := engine.Lock(ctx, tx, piece, false)
-		if err != nil {
-			return err
-		}
-		return engine.Apply(ctx, tx, p, engine.Change{Event: m.Event{Kind: m.Created}}, now)
+		piece, err = s.newGoal(ctx, tx, run, spec, nil)
+		return err
 	})
 	return
 }
@@ -150,6 +128,9 @@ func (s *Server) SetRun(ctx context.Context, run int64, action string) error {
 		if status == "finished" || status == "cancelled" {
 			return refuse("run_over", "run %d is already %s", run, status)
 		}
+		if status == "planning" && action != "cancel" {
+			return refuse("planning", "run %d is still being planned", run)
+		}
 		to := map[string]string{"pause": "paused", "stop": "paused", "resume": "active", "cancel": "cancelled"}[action]
 		if to == "" {
 			return refuse("bad_request", "unknown action %q", action)
@@ -161,7 +142,7 @@ func (s *Server) SetRun(ctx context.Context, run int64, action string) error {
 				return err
 			}
 		case "cancel":
-			pieces, err := ids(ctx, tx, "select id from pieces where run_id = $1 and state not in ('accepted', 'withdrawn') order by id", run)
+			pieces, err := ids(ctx, tx, "select id from pieces where run_id = $1 and state not in ('accepted', 'withdrawn', 'handed_off') order by id", run)
 			if err != nil {
 				return err
 			}
@@ -232,13 +213,15 @@ type Status struct {
 
 func (s *Server) Status(ctx context.Context) (st Status, err error) {
 	err = s.db.Tx(ctx, "status", func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `select j.name, r.id, r.status, p.id, (select title from specs where piece_id = p.id order by version desc limit 1), p.state,
+		rows, err := tx.Query(ctx, `select j.name, r.id, r.status, p.id,
+				case p.kind when 'plan' then 'planning: ' else '' end || coalesce((select title from specs where piece_id = p.id order by version desc limit 1), 'no spec yet'), p.state,
 				coalesce((select array_agg(a.duty || ' on ' || a.model || ' (' || w.name || ')' order by a.id) from attempts a join workers w on w.id = a.worker_id
 					where a.piece_id = p.id and a.ended_at is null), '{}'),
 				coalesce((select array_agg(duty order by id) from jobs where piece_id = p.id and status = 'ready'), '{}')
 					|| coalesce((select array_agg(purpose || ' run' order by id) from test_runs where piece_id = p.id and status in ('queued', 'running')), '{}'),
 				case when p.state = 'stuck' then coalesce((select reason from transitions where piece_id = p.id order by id desc limit 1), '') else '' end
-			from pieces p join runs r on r.id = p.run_id join projects j on j.id = r.project_id order by p.id`)
+			from pieces p join runs r on r.id = p.run_id join projects j on j.id = r.project_id
+			where p.kind = 'goal' or p.state not in ('handed_off', 'withdrawn') order by p.id`)
 		if err != nil {
 			return err
 		}
@@ -290,8 +273,10 @@ func (s *Server) Piece(ctx context.Context, id int64) (d PieceDetail, err error)
 			return err
 		}
 		d = PieceDetail{ID: id, State: p.Snap.State, Run: p.RunID, RunStatus: p.RunStatus, Guidance: p.Guidance, Failed: p.Snap.Failed}
-		if d.Spec, err = s.spec(ctx, tx, p.SpecID); err != nil {
-			return err
+		if p.SpecID != 0 {
+			if d.Spec, err = s.spec(ctx, tx, p.SpecID); err != nil {
+				return err
+			}
 		}
 		if d.State == m.Accepted {
 			d.Description = &Description{}
