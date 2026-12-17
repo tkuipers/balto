@@ -6,9 +6,11 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,10 +22,24 @@ import (
 // Call makes one tool call. A refusal is in the answer; an error means the job is over.
 type Call func(tool string, args any) (server.Answer, error)
 
+// Env is what an agent's adapter can ask of its worker, for one job.
+type Env struct {
+	Call  Call
+	Files func(ctx context.Context, w io.Writer) error // the job's code, as a tar archive
+	Doing func(what string)                            // tells Tyler what the agent is busy with
+}
+
 // Adapter runs one kind of agent.
 type Adapter interface {
+	// Can lists what its agents know how to do.
+	Can() []server.Can
 	// Run returns when the agent has ended. The error says why, if it was not the agent's own doing.
-	Run(ctx context.Context, job server.Job, call Call) error
+	Run(ctx context.Context, job server.Job, env Env) (server.Used, error)
+}
+
+// Gate is an adapter that sometimes should not be given work.
+type Gate interface {
+	State() server.WorkerState
 }
 
 var (
@@ -47,6 +63,7 @@ type Worker struct {
 	session string
 	mu      sync.Mutex
 	running map[int64]context.CancelCauseFunc
+	told    string // the last state reported
 }
 
 // Run works until ctx ends, then hands its jobs back. It also returns when the
@@ -65,10 +82,10 @@ func (w *Worker) Run(ctx context.Context) error {
 	life, die := context.WithCancelCause(context.Background())
 	defer die(nil)
 	var hello server.ConnectReply
-	if err := w.keepTrying(ctx, "/worker/connect", server.ConnectRequest{Protocol: server.Protocol, Models: w.Models}, &hello); err != nil {
+	if err := w.keepTrying(ctx, "/worker/connect", server.ConnectRequest{Protocol: server.Protocol, Models: w.Models, Can: w.Adapter.Can()}, &hello); err != nil {
 		return err
 	}
-	w.session = hello.Session
+	w.session, w.told = hello.Session, ""
 
 	var jobs sync.WaitGroup
 	beat, poll := time.NewTicker(w.Heartbeat), time.NewTicker(w.Poll)
@@ -92,7 +109,10 @@ func (w *Worker) Run(ctx context.Context) error {
 		case <-beat.C:
 			err = w.beat(life)
 		case <-poll.C:
-			err = w.claim(life, &jobs, die)
+			var open bool
+			if open, err = w.report(life); open && err == nil {
+				err = w.claim(life, &jobs, die)
+			}
 		}
 		var refused *server.Error
 		if errors.As(err, &refused) {
@@ -110,6 +130,26 @@ func (w *Worker) stopAll(why error) {
 	for _, stop := range w.running {
 		stop(why)
 	}
+}
+
+// report tells the server if this worker has stopped or started taking work, and
+// returns whether it takes any.
+func (w *Worker) report(ctx context.Context) (open bool, err error) {
+	gate, ok := w.Adapter.(Gate)
+	if !ok {
+		return true, nil
+	}
+	st := gate.State()
+	b, _ := json.Marshal(st)
+	if string(b) != w.told {
+		c, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		if err := w.Client.Call(c, "/worker/report", server.ReportRequest{Session: w.session, State: st}, &server.Empty{}); err != nil {
+			return false, err
+		}
+		w.told = string(b)
+	}
+	return st.Paused == "", nil
 }
 
 func (w *Worker) beat(ctx context.Context) error {
@@ -169,8 +209,23 @@ func (w *Worker) claim(ctx context.Context, jobs *sync.WaitGroup, die context.Ca
 func (w *Worker) do(ctx, life context.Context, j server.Job) error {
 	run, cancel := context.WithTimeout(ctx, time.Duration(j.LimitSeconds)*time.Second)
 	defer cancel()
-	err := w.Adapter.Run(run, j, func(tool string, args any) (server.Answer, error) {
-		return w.call(run, j, tool, args)
+	var telling sync.Mutex
+	used, err := w.Adapter.Run(run, j, Env{
+		Call: func(tool string, args any) (server.Answer, error) { return w.call(run, j, tool, args) },
+		Files: func(ctx context.Context, out io.Writer) error {
+			return w.Client.Stream(ctx, "/worker/files", server.DoingRequest{Session: w.session, Token: j.Token}, out)
+		},
+		Doing: func(what string) {
+			if !telling.TryLock() {
+				return // the last one is still on its way, and this is only for show
+			}
+			go func() {
+				defer telling.Unlock()
+				c, cancel := context.WithTimeout(run, 5*time.Second)
+				defer cancel()
+				w.Client.Call(c, "/worker/doing", server.DoingRequest{Session: w.session, Token: j.Token, Text: what}, &server.Empty{})
+			}()
+		},
 	})
 	if errors.Is(err, ErrCrash) {
 		return err
@@ -178,7 +233,7 @@ func (w *Worker) do(ctx, life context.Context, j server.Job) error {
 	if err != nil && ctx.Err() == nil && run.Err() == nil && !errors.Is(err, ErrOutage) {
 		slog.Warn("an agent ended with an error", "duty", j.Duty, "piece", j.Piece, "error", err)
 	}
-	end := server.EndedRequest{Session: w.session, Token: j.Token, Why: server.EndFinished}
+	end := server.EndedRequest{Session: w.session, Token: j.Token, Why: server.EndFinished, Used: used}
 	switch {
 	case errors.Is(context.Cause(ctx), errStopped):
 		return nil
@@ -187,7 +242,7 @@ func (w *Worker) do(ctx, life context.Context, j server.Job) error {
 	case errors.Is(run.Err(), context.DeadlineExceeded):
 		end.Why = server.EndTimeout
 	case errors.Is(err, ErrOutage):
-		end.Why, end.Detail = server.EndOutage, err.Error()
+		end.Why, end.Detail = server.EndOutage, strings.TrimPrefix(err.Error(), ErrOutage.Error()+": ")
 	}
 	return w.keepTrying(life, "/worker/ended", end, &server.Empty{})
 }

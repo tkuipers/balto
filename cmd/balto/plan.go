@@ -170,8 +170,8 @@ func printDraft(out io.Writer, c server.Conversation) {
 }
 
 // waitForTurn waits until Balto has nothing more to do before Tyler acts. tell is
-// told, once each, who is being waited for.
-func waitForTurn(ctx context.Context, project string, tell func(who string)) (server.Conversation, error) {
+// told who is being waited for, and what they are doing, each time that changes.
+func waitForTurn(ctx context.Context, project string, tell func(what string)) (server.Conversation, error) {
 	last := ""
 	for {
 		c, err := show(ctx, project)
@@ -181,9 +181,18 @@ func waitForTurn(ctx context.Context, project string, tell func(who string)) (se
 		if c.Waiting == "you" || c.Waiting == "nobody" {
 			return c, nil
 		}
-		if tell != nil && c.Waiting != last {
-			tell(c.Waiting)
-			last = c.Waiting
+		what := "waiting for the " + c.Waiting
+		if c.Blocked != "" {
+			what += ": " + c.Blocked
+		} else if c.Doing != "" {
+			what = "the " + c.Waiting + " is " + c.Doing
+			if !strings.Contains(strings.SplitN(c.Doing, " ", 2)[0], "ing") {
+				what = "the " + c.Waiting + ": " + c.Doing
+			}
+		}
+		if tell != nil && what != last {
+			tell(what)
+			last = what
 		}
 		select {
 		case <-ctx.Done():
@@ -242,7 +251,7 @@ func talk(ctx context.Context, project string, opened bool, in io.Reader, out io
 	}
 	var heard int64
 	for first := true; ; first = false {
-		c, err := waitForTurn(ctx, project, func(who string) { fmt.Fprintf(out, "          (waiting for the %s)\n", who) })
+		c, err := waitForTurn(ctx, project, func(what string) { fmt.Fprintf(out, "          (%s)\n", clean(what)) })
 		if errors.Is(err, context.Canceled) {
 			return nil
 		} else if err != nil {
@@ -321,6 +330,9 @@ func changes(ctx context.Context, args []string, out io.Writer) error {
 		}
 		if i.Piece != 0 {
 			line += fmt.Sprintf(" (piece %d, requirement %d)", i.Piece, i.Existing)
+		}
+		if len(i.Paths) > 0 {
+			line += " in " + strings.Join(i.Paths, ", ")
 		}
 		if i.Why != "" {
 			line += ": " + i.Why

@@ -84,32 +84,34 @@ func Cases(text string) []toy.Test {
 	return cases
 }
 
-func (f *Fake) Run(ctx context.Context, j server.Job, call Call) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(f.Think):
+// Can: a fake agent can do everything, but only for toys.
+func (f *Fake) Can() []server.Can { return []server.Can{{Kind: "toy"}} }
+
+func (f *Fake) Run(ctx context.Context, j server.Job, env Env) (used server.Used, err error) {
+	pause := func(d time.Duration) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(d):
+			return nil
+		}
+	}
+	if err := pause(f.Think); err != nil {
+		return used, err
 	}
 	do := f.rule(j)
 	switch do {
 	case DoSilent:
-		return nil
+		return used, nil
 	case DoHang:
 		<-ctx.Done()
-		return ctx.Err()
+		return used, ctx.Err()
 	case DoOutage:
-		return ErrOutage
+		return used, ErrOutage
 	case DoCrash:
-		return ErrCrash
+		return used, ErrCrash
 	}
-	return Work(j, do, call, func() error {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(max(f.Retry, time.Millisecond)):
-			return nil
-		}
-	})
+	return used, Work(j, do, env.Call, func() error { return pause(max(f.Retry, time.Millisecond)) })
 }
 
 // Work does one job through the tools. wait is called while the server is busy.

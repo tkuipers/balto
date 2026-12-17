@@ -1,0 +1,10 @@
+{
+  "agent": "claude",
+  "slots": 2,
+  "effort": "high",
+  "keep_for_me_percent": 30,
+  "models": [
+    { "name": "claude-opus-5-5", "family": "claude", "strength": "strong" },
+    { "name": "claude-sonnet-5-5", "family": "claude", "strength": "cheap" }
+  ]
+}

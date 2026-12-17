@@ -281,7 +281,9 @@ func TestGoingWrong(t *testing.T) {
 						break
 					}
 					for _, o := range r.claim(w) {
-						r.do(w, o, "")
+						if o.Duty != m.Judge { // the failed audit may already have cancelled it
+							r.do(w, o, "")
+						}
 					}
 					if r.state(piece) == m.Testing {
 						break
@@ -356,7 +358,7 @@ func TestStuckAndRetry(t *testing.T) {
 		if j.Try != i {
 			t.Fatalf("try %d, want %d", j.Try, i)
 		}
-		r.ok(r.Ended(ctx, w, j.Token, server.EndFinished, ""))
+		r.ok(r.Ended(ctx, server.EndedRequest{Session: w, Token: j.Token, Why: server.EndFinished}))
 	}
 	if s := r.state(piece); s != m.Stuck {
 		t.Fatal(s)
@@ -508,7 +510,7 @@ func TestOutageTriesAnotherModel(t *testing.T) {
 	w := r.connect("w", strongA, strongB)
 	_, piece := r.start(spec)
 	j := r.claim(w)[m.Design]
-	r.ok(r.Ended(ctx, w, j.Token, server.EndOutage, "quota"))
+	r.ok(r.Ended(ctx, server.EndedRequest{Session: w, Token: j.Token, Why: server.EndOutage, Detail: "quota"}))
 	r.clock = r.clock.Add(time.Minute)
 	if next := r.claim(w)[m.Design]; next.Model == j.Model || next.Model == "" {
 		t.Fatalf("%s then %s", j.Model, next.Model)

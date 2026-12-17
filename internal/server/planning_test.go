@@ -39,7 +39,7 @@ func (r *rig) turn(session string, how map[m.Duty]string) server.Conversation {
 			if j.Piece == c.Piece {
 				r.do(session, j, how[j.Duty])
 			} else {
-				r.ok(r.Ended(ctx, session, j.Token, server.EndStopped, ""))
+				r.ok(r.Ended(ctx, server.EndedRequest{Session: session, Token: j.Token, Why: server.EndStopped}))
 			}
 		}
 		r.clock = r.clock.Add(time.Minute)
@@ -438,7 +438,7 @@ func TestNeeds(t *testing.T) {
 	}
 	r.ok(r.Say(ctx, "p", "small: 1=I; that's all"))
 	r.clock = r.clock.Add(time.Minute)
-	if n := needs(); !strings.Contains(n, "no worker is connected") || strings.Contains(n, "reply") {
+	if n := needs(); !strings.Contains(n, "no connected worker can do this") || strings.Contains(n, "reply") {
 		t.Fatal(n)
 	}
 	w := r.connect("w", cheapA, strongB)

@@ -79,6 +79,8 @@ The worker program offers the tools over MCP. Each role gets only its own:
 | Auditor | `submit_spec_check`, `submit_change_check`, `submit_test_check`, `submit_plan_review`, `submit_tests`, `get_solution`, `run_in_sandbox`, `submit_verdict`, `submit_ruling` |
 | Technical writer | `submit_description`, `report_mismatch` |
 
+**For files and commands**, inside the job's own container: `list_files`, `read_file` and `search` for everyone who works on code, `write_file` and `edit_file` for those who change it, and `run` for those and for auditors.
+
 - **The server decides who is calling.** It gives each assignment a one-time token and looks up the piece, role, model and attempt from it. Nothing the worker or agent claims about these is believed.
 - **Answers are filtered by role.** `get_piece` never shows impl the hidden tests, QA the plan's approach, or the writer impl's history. `get_solution` is refused until the auditor's blind tests are locked.
 - **Tools request; the server decides.** Every call is checked against a schema, the role, the word limits and the current state. A rejected call returns a clear reason so the agent can correct it. Repeating the same call returns the same answer.
@@ -108,6 +110,7 @@ The worker program offers the tools over MCP. Each role gets only its own:
 
 - **Every piece starts from the latest trunk** in its own short-lived working copy, deleted once it lands. If trunk contains suspect or revoked code, nothing that would use that code can start, test or land.
 - **Only the server lands code.** Agents have no push access. `submit_result` hands over a snapshot, and the server does the rest. Only example tests land; hidden and auditor tests never do.
+- **Until there is a merge queue, one piece lands at a time**: its patch is applied to the newest trunk, everything is tested again, and it is pushed.
 - **A merge queue keeps trunk working.** The server brings the piece up to date with trunk and reruns its tests, the tests of everything it uses or is used by, and the project's automatic checks. Pieces are checked in batches unless they change the same file or one uses the other. If a batch fails, it is split until the cause is found, and only that piece goes back.
 - **A failing test blocks a landing only if it passes on trunk without the change.** Tests of pieces already suspect do not block the fix they are waiting for.
 - **Conflicts go back to impl** with the new trunk, and do not count as failed attempts. If resolving one changes the code, the piece is tested and audited again. After two conflicts, the piece reserves those files for a limited time.

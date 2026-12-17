@@ -21,13 +21,47 @@ func taken(err error) bool {
 	return errors.As(err, &pg) && pg.Code == "23505"
 }
 
+// CreateProject makes a project for toy work.
 func (s *Server) CreateProject(ctx context.Context, name string) (id int64, err error) {
+	return s.AddProject(ctx, ProjectRequest{Name: name})
+}
+
+// ProjectRequest describes a new project. With a repository, it is about Go code.
+type ProjectRequest struct {
+	Name  string `json:"name"`
+	Repo  string `json:"repo,omitempty"`
+	Trunk string `json:"trunk,omitempty"`
+}
+
+func (s *Server) AddProject(ctx context.Context, q ProjectRequest) (id int64, err error) {
+	name, work := q.Name, "toy"
+	if q.Trunk == "" {
+		q.Trunk = "main"
+	}
+	if q.Repo != "" {
+		if work = "go"; s.cfg.Repos == nil {
+			return 0, refuse("bad_request", "this server has nowhere to keep repositories")
+		}
+	}
 	if strings.TrimSpace(name) == "" {
 		return 0, refuse("bad_request", "a project needs a name")
 	}
 	err = s.db.Tx(ctx, "create project", func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, "insert into projects (name, created_at) values ($1, $2) returning id", name, s.now()).Scan(&id)
+		return tx.QueryRow(ctx, "insert into projects (name, created_at, kind, repo, trunk) values ($1, $2, $3, $4, $5) returning id",
+			name, s.now(), work, q.Repo, q.Trunk).Scan(&id)
 	})
+	if err == nil && q.Repo != "" {
+		if err = s.cfg.Repos.Add(ctx, id, q.Repo, q.Trunk); err != nil {
+			bad := err
+			err = s.db.Tx(ctx, "drop project", func(tx pgx.Tx) error {
+				_, err := tx.Exec(ctx, "delete from projects where id = $1", id)
+				return err
+			})
+			if err == nil {
+				err = refuse("bad_repo", "cannot use that repository: %v", bad)
+			}
+		}
+	}
 	if taken(err) {
 		err = refuse("exists", "there is already a project called %q", name)
 	}
@@ -204,6 +238,8 @@ type WorkerLine struct {
 	LastSeen *time.Time `json:"last_seen"`
 	Models   []string   `json:"models"`
 	Live     bool       `json:"live"`
+	Paused   string     `json:"paused,omitempty"`
+	Until    *time.Time `json:"paused_until,omitempty"`
 }
 
 type Status struct {
@@ -215,7 +251,7 @@ func (s *Server) Status(ctx context.Context) (st Status, err error) {
 	err = s.db.Tx(ctx, "status", func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `select j.name, r.id, r.status, p.id,
 				case p.kind when 'plan' then 'planning: ' else '' end || coalesce((select title from specs where piece_id = p.id order by version desc limit 1), 'no spec yet'), p.state,
-				coalesce((select array_agg(a.duty || ' on ' || a.model || ' (' || w.name || ')' order by a.id) from attempts a join workers w on w.id = a.worker_id
+				coalesce((select array_agg(a.duty || ' on ' || a.model || ' (' || w.name || ')' || case a.doing when '' then '' else ': ' || a.doing end order by a.id) from attempts a join workers w on w.id = a.worker_id
 					where a.piece_id = p.id and a.ended_at is null), '{}'),
 				coalesce((select array_agg(duty order by id) from jobs where piece_id = p.id and status = 'ready'), '{}')
 					|| coalesce((select array_agg(purpose || ' run' order by id) from test_runs where piece_id = p.id and status in ('queued', 'running')), '{}'),
@@ -229,7 +265,7 @@ func (s *Server) Status(ctx context.Context) (st Status, err error) {
 			return err
 		}
 		rows, err = tx.Query(ctx, `select name, revoked, last_seen, coalesce((select array_agg(name order by position) from worker_models where worker_id = w.id), '{}'),
-			not revoked and coalesce(last_seen > $1, false) from workers w order by id`, s.now().Add(-s.cfg.Silence))
+			not revoked and coalesce(last_seen > $1, false), paused, paused_until from workers w order by id`, s.now().Add(-s.cfg.Silence))
 		if err != nil {
 			return err
 		}

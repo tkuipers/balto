@@ -5,9 +5,12 @@ package toy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"balto/internal/kind"
 )
 
 type Solution struct {
@@ -23,11 +26,10 @@ type Test struct {
 // stands for a badly written test.
 const Random = "random"
 
-// Failure kinds, which are all that impl may learn about a hidden test.
 const (
-	Wrong = "wrong answer"
-	Crash = "crash"
-	Slow  = "too slow"
+	Wrong = kind.Wrong
+	Crash = kind.Crash
+	Slow  = kind.Slow
 )
 
 // Empty is the answer that does nothing.
@@ -86,4 +88,44 @@ func Run(s Solution, t Test, repeat int) (failure, got string) {
 		return Wrong, got
 	}
 	return "", got
+}
+
+// Kind is toy work, as the rest of Balto sees it.
+type Kind struct{}
+
+func (Kind) CheckSolution(raw json.RawMessage) error { _, err := ParseSolution(raw); return err }
+func (Kind) CheckTest(raw json.RawMessage) error     { _, err := ParseTest(raw); return err }
+
+func (Kind) CheckWrong(raw json.RawMessage) error {
+	s, err := ParseSolution(raw)
+	if err == nil && !s.Steady() {
+		err = fmt.Errorf("a wrong answer must always behave the same way")
+	}
+	return err
+}
+
+func (Kind) Empty() json.RawMessage { return json.RawMessage(`{"table":{}}`) }
+
+func (Kind) Run(_ context.Context, solution json.RawMessage, tests []json.RawMessage, repeats int) ([][]kind.Outcome, error) {
+	s, err := ParseSolution(solution)
+	if err != nil {
+		return nil, err
+	}
+	out := make([][]kind.Outcome, len(tests))
+	for i, raw := range tests {
+		t, err := ParseTest(raw)
+		if err != nil {
+			return nil, err
+		}
+		for n := range repeats {
+			failure, got := Run(s, t, n)
+			out[i] = append(out[i], kind.Outcome{Failure: failure, Got: got})
+		}
+	}
+	return out, nil
+}
+
+func (Kind) Explain(raw json.RawMessage, o kind.Outcome) string {
+	t, _ := ParseTest(raw)
+	return fmt.Sprintf("input %q should give %q, got %q", t.Input, t.Expected, o.Got)
 }

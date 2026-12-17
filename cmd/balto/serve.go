@@ -15,8 +15,10 @@ import (
 	"strings"
 	"time"
 
+	"balto/internal/claude"
 	"balto/internal/client"
 	m "balto/internal/machine"
+	"balto/internal/repo"
 	"balto/internal/server"
 	"balto/internal/store"
 	"balto/internal/worker"
@@ -113,9 +115,12 @@ func serve(ctx context.Context, addr string) error {
 
 	ctx, fail := context.WithCancelCause(ctx)
 	defer fail(nil)
-	s := server.New(db, server.Config{})
+	s := server.New(db, server.Config{Repos: &repo.Store{Dir: filepath.Join(dataDir(), "repos")}})
 	if err := s.Recover(ctx); err != nil {
 		return err
+	}
+	if err := s.Fetch(ctx); err != nil {
+		slog.Error("cannot fetch every repository", "error", err)
 	}
 	servers := []*http.Server{}
 	for l, h := range map[net.Listener]http.Handler{workers: s.WorkerHandler(), operator: s.OperatorHandler()} {
@@ -209,6 +214,10 @@ type workerConfig struct {
 	Models   []m.Model `json:"models"`
 	Scenario string    `json:"scenario"` // rules that make the fake agent go wrong
 	ThinkMS  int       `json:"think_ms"` // how long the fake agent pretends to think
+
+	Agent  string `json:"agent"`               // fake, or claude for Claude Code
+	Effort string `json:"effort"`              // for Claude Code: low, medium, high, xhigh or max
+	Keep   *int   `json:"keep_for_me_percent"` // how much of each usage limit to leave alone; default 30
 }
 
 func runWorker(ctx context.Context, path string) error {
@@ -222,12 +231,37 @@ func runWorker(ctx context.Context, path string) error {
 	if c.Scenario != "" && !filepath.IsAbs(c.Scenario) {
 		c.Scenario = filepath.Join(filepath.Dir(path), c.Scenario)
 	}
-	fake, err := worker.LoadFake(c.Scenario)
-	if err != nil {
-		return err
+	var adapter worker.Adapter
+	switch c.Agent {
+	case "", "fake":
+		c.Agent = "fake"
+		fake, err := worker.LoadFake(c.Scenario)
+		if err != nil {
+			return err
+		}
+		fake.Think, fake.Retry = time.Duration(c.ThinkMS)*time.Millisecond, 200*time.Millisecond
+		adapter = fake
+	case "claude":
+		self, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		keep := 30
+		if c.Keep != nil {
+			keep = *c.Keep
+		}
+		if keep < 0 || keep > 100 {
+			return fmt.Errorf("%s: keep_for_me_percent is from 0 to 100", path)
+		}
+		a := &claude.Adapter{Self: self, Dir: filepath.Join(dataDir(), "claude"), Effort: c.Effort, Keep: float64(keep) / 100}
+		if err := a.Prepare(); err != nil {
+			return err
+		}
+		adapter = a
+	default:
+		return fmt.Errorf("%s: an agent is fake or claude, not %q", path, c.Agent)
 	}
-	fake.Think, fake.Retry = time.Duration(c.ThinkMS)*time.Millisecond, 200*time.Millisecond
-	w := &worker.Worker{Client: &client.Client{Base: c.Server, Token: c.Token, HTTP: &http.Client{}}, Models: c.Models, Adapter: fake, Slots: c.Slots}
-	slog.Info("worker starting", "server", c.Server, "slots", c.Slots)
+	w := &worker.Worker{Client: &client.Client{Base: c.Server, Token: c.Token, HTTP: &http.Client{}}, Models: c.Models, Adapter: adapter, Slots: c.Slots}
+	slog.Info("worker starting", "server", c.Server, "agent", c.Agent, "slots", c.Slots)
 	return w.Run(ctx)
 }

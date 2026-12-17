@@ -67,12 +67,18 @@ func TestLateTestRuns(t *testing.T) {
 	if second == nil || second.ID != slow.ID {
 		t.Fatal("a run that took too long was not tried again")
 	}
-	ok(s.finishRun(ctx, slow, slow.run(1)))
+	finish := func(w *work) {
+		t.Helper()
+		f, err := w.run(ctx, 1)
+		ok(err)
+		ok(s.finishRun(ctx, w, f))
+	}
+	finish(slow)
 	if st := state(); st != m.Testing {
 		t.Fatalf("the late run moved the piece to %s", st)
 	}
 	ok(s.SetRun(ctx, run, "cancel"))
-	ok(s.finishRun(ctx, second, second.run(1)))
+	finish(second)
 	if st := state(); st != m.Withdrawn {
 		t.Fatalf("the cancelled run moved the piece to %s", st)
 	}

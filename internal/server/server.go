@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"slices"
 	"time"
@@ -15,8 +16,11 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"balto/internal/engine"
+	"balto/internal/kind"
 	m "balto/internal/machine"
+	"balto/internal/repo"
 	"balto/internal/store"
+	"balto/internal/toy"
 )
 
 // Protocol is the version of the worker protocol. A worker with another version gets no work.
@@ -31,6 +35,7 @@ type Config struct {
 	Defer          time.Duration // how long a check waits for a more independent worker
 	RunLease       time.Duration // how long one test run may take before another try
 	LandingRepeats int
+	Repos          *repo.Store // for projects about code; without it there can be none
 }
 
 type Server struct {
@@ -59,6 +64,16 @@ func New(db *store.DB, cfg Config) *Server {
 	s := &Server{db: db, cfg: cfg}
 	s.started = s.now()
 	return s
+}
+
+// kinds are the kinds of work that the server can test.
+var kinds = map[string]kind.Kind{"toy": toy.Kind{}}
+
+func (s *Server) kind(name string) (kind.Kind, error) {
+	if k := kinds[name]; k != nil {
+		return k, nil
+	}
+	return nil, fmt.Errorf("the server cannot test %q work yet", name)
 }
 
 // now is cut to what Postgres can store, so that times read back compare equal.
@@ -104,10 +119,21 @@ type Job struct {
 	Try          int    `json:"try"`                   // 1 the first time this job is tried on this piece
 	Model        string `json:"model"`
 	LimitSeconds int    `json:"limit_seconds"`
+	Kind         string `json:"kind"`
+	Base         string `json:"base,omitempty"` // the commit to work from, if this is about code
+}
+
+// Can is what a worker's agents know how to do, for one kind of work.
+type Can struct {
+	Kind   string   `json:"kind"`
+	Duties []m.Duty `json:"duties,omitempty"` // none means all
 }
 
 // Connect starts a new session for a worker. Whatever its last session was running is lost.
-func (s *Server) Connect(ctx context.Context, workerToken string, protocol int, models []m.Model) (session string, err error) {
+func (s *Server) Connect(ctx context.Context, workerToken string, protocol int, models []m.Model, can ...Can) (session string, err error) {
+	if len(can) == 0 {
+		can = []Can{{Kind: "toy"}}
+	}
 	if protocol != Protocol {
 		return "", refuse(CodeVersion, "this server speaks protocol %d, and the worker %d", Protocol, protocol)
 	}
@@ -123,7 +149,7 @@ func (s *Server) Connect(ctx context.Context, workerToken string, protocol int, 
 	var old []int64
 	err = s.db.Tx(ctx, "connect", func(tx pgx.Tx) error {
 		var id int64
-		err := tx.QueryRow(ctx, `update workers set session = $2, last_seen = $3, free = 0 where token_hash = $1 and not revoked returning id`,
+		err := tx.QueryRow(ctx, `update workers set session = $2, last_seen = $3, free = 0, paused = '', paused_until = null where token_hash = $1 and not revoked returning id`,
 			hash(workerToken), session, s.now()).Scan(&id)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return refuse(CodeUnauthorized, "unknown worker token")
@@ -136,6 +162,19 @@ func (s *Server) Connect(ctx context.Context, workerToken string, protocol int, 
 		for i, x := range models {
 			if _, err := tx.Exec(ctx, "insert into worker_models values ($1, $2, $3, $4, $5)", id, i, x.Name, x.Family, x.Strength); err != nil {
 				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, "delete from worker_can where worker_id = $1", id); err != nil {
+			return err
+		}
+		for _, c := range can {
+			if len(c.Duties) == 0 {
+				c.Duties = []m.Duty{""}
+			}
+			for _, d := range c.Duties {
+				if _, err := tx.Exec(ctx, "insert into worker_can values ($1, $2, $3)", id, c.Kind, d); err != nil {
+					return err
+				}
 			}
 		}
 		old, err = ids(ctx, tx, "select id from attempts where worker_id = $1 and ended_at is null order by id", id)
@@ -181,6 +220,8 @@ type candidate struct {
 	Worked                  []string
 	MakerModel, MakerFamily string
 	Builder                 string
+	Project                 int64
+	Kind                    string
 }
 
 // Claim gives a worker up to free jobs. It never waits for a lock, so it cannot
@@ -203,10 +244,13 @@ func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, er
 				coalesce((select array_agg(distinct a.family) from attempts a where a.piece_id = p.id
 					and (a.outcome is null or a.outcome in ('done', 'failed', 'cancelled'))), '{}'),
 				coalesce(maker.model, ''), coalesce(maker.family, ''),
-				coalesce((select model from attempts where piece_id = p.id and duty = 'build' and outcome = 'done' order by id desc limit 1), '')
+				coalesce((select model from attempts where piece_id = p.id and duty = 'build' and outcome = 'done' order by id desc limit 1), ''), w.id, w.kind
 			from jobs j
 			join pieces p on p.id = j.piece_id
-			join runs r on r.id = p.run_id and (r.status = 'active' or (p.kind = 'plan' and r.status <> 'cancelled'))
+			join runs r on r.id = p.run_id
+				and (r.max_attempts is null or p.kind = 'plan' or r.max_attempts > (select count(*) from attempts a join pieces g on g.id = a.piece_id where g.run_id = r.id and g.kind = 'goal'))
+				and (r.status = 'active' or (p.kind = 'plan' and r.status <> 'cancelled'))
+			join projects w on w.id = r.project_id
 			left join attempts maker on maker.id = case j.duty
 				when 'check_spec' then (select max(id) from attempts where piece_id = p.id and duty = 'plan' and outcome = 'done')
 				when 'check_changes' then (select attempt_id from change_lists where id = p.changes_id)
@@ -217,9 +261,10 @@ func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, er
 				when 'judge' then (select attempt_id from results where id = p.result_id)
 				when 'check_description' then (select attempt_id from descriptions where id = p.description_id) end
 			where j.status = 'ready' and j.ready_at <= $1
+				and exists (select from worker_can c where c.worker_id = $2 and c.kind = w.kind and c.duty in ('', j.duty))
 			order by p.kind = 'plan' desc, -- Tyler is waiting
 				j.duty in ('plan_review', 'check_tests', 'ruling', 'audit', 'judge', 'check_description') desc, j.ready_at, j.id
-			limit 100`, now)
+			limit 100`, now, worker)
 		if err != nil {
 			return err
 		}
@@ -295,7 +340,12 @@ func (s *Server) assign(ctx context.Context, tx pgx.Tx, c candidate, worker int6
 		return nil, err
 	}
 	token, h := newToken()
-	job := &Job{Token: token, Piece: c.Piece, Duty: c.Duty, Model: model.Name, LimitSeconds: int(s.cfg.JobLimit.Seconds())}
+	job := &Job{Token: token, Piece: c.Piece, Duty: c.Duty, Model: model.Name, LimitSeconds: int(s.cfg.JobLimit.Seconds()), Kind: c.Kind}
+	if s.cfg.Repos != nil && c.Kind != "toy" {
+		if job.Base = s.cfg.Repos.Head(c.Project); job.Base == "" {
+			return nil, nil // not fetched yet since the server started
+		}
+	}
 	if c.Duty == m.Judge {
 		job.Requirement = m.JudgeRequirement(c.Slot)
 	}
@@ -306,9 +356,9 @@ func (s *Server) assign(ctx context.Context, tx pgx.Tx, c candidate, worker int6
 	if _, err := tx.Exec(ctx, "update jobs set status = 'leased' where id = $1", c.Job); err != nil {
 		return nil, err
 	}
-	err = tx.QueryRow(ctx, `insert into attempts (job_id, piece_id, duty, worker_id, model, family, strength, independence, token_hash, started_at, deadline)
-		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning id`,
-		c.Job, c.Piece, c.Duty, worker, model.Name, model.Family, model.Strength, level, h, now, now.Add(s.cfg.JobLimit)).Scan(&job.Attempt)
+	err = tx.QueryRow(ctx, `insert into attempts (job_id, piece_id, duty, worker_id, model, family, strength, independence, token_hash, started_at, deadline, base)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) returning id`,
+		c.Job, c.Piece, c.Duty, worker, model.Name, model.Family, model.Strength, level, h, now, now.Add(s.cfg.JobLimit), job.Base).Scan(&job.Attempt)
 	return job, err
 }
 
@@ -331,7 +381,8 @@ func (s *Server) Heartbeat(ctx context.Context, session string, running []int64,
 			worker, running); err != nil {
 			return err
 		}
-		live, err := ids(ctx, tx, "select id from attempts where worker_id = $1 and ended_at is null", worker)
+		// One that has handed in its work ends by itself, and then says what it cost.
+		live, err := ids(ctx, tx, "select id from attempts where worker_id = $1 and (ended_at is null or outcome = 'done')", worker)
 		if err != nil {
 			return err
 		}
@@ -418,11 +469,34 @@ const (
 	EndStopped  = "stopped" // the worker is shutting down
 )
 
-// Ended reports that an agent is no longer running. After a submission it changes nothing.
-func (s *Server) Ended(ctx context.Context, session, token, why, detail string) error {
+// Used is what one agent run cost.
+type Used struct {
+	CostUSD      float64 `json:"cost_usd"` // at API prices, whatever is really paid
+	InputTokens  int64   `json:"input_tokens"`
+	CachedTokens int64   `json:"cached_tokens"`
+	OutputTokens int64   `json:"output_tokens"`
+	Turns        int     `json:"turns"`
+}
+
+// EndedRequest reports that an agent is no longer running.
+type EndedRequest struct {
+	Session string `json:"session"`
+	Token   string `json:"token"`
+	Why     string `json:"why"`
+	Detail  string `json:"detail"`
+	Used    Used   `json:"used"`
+}
+
+// Ended records what a run cost. If the agent submitted nothing, it also ends its job.
+func (s *Server) Ended(ctx context.Context, q EndedRequest) error {
 	var a *attempt
+	why, detail := q.Why, q.Detail
 	err := s.db.Tx(ctx, "ended", func(tx pgx.Tx) (err error) {
-		a, err = s.authorize(ctx, tx, session, token)
+		if a, err = s.authorize(ctx, tx, q.Session, q.Token); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `update attempts set cost_usd = $2, input_tokens = $3, cached_tokens = $4, output_tokens = $5, turns = $6, doing = '' where id = $1`,
+			a.ID, q.Used.CostUSD, q.Used.InputTokens, q.Used.CachedTokens, q.Used.OutputTokens, q.Used.Turns)
 		return err
 	})
 	if err != nil || a.Outcome != nil {
@@ -442,6 +516,96 @@ func (s *Server) Ended(ctx context.Context, session, token, why, detail string) 
 		return s.release(ctx, a.ID, "stopped", "the worker was shut down")
 	}
 	return refuse("bad_request", "unknown reason %q", why)
+}
+
+// WorkerState is what a worker says about itself.
+type WorkerState struct {
+	Paused string             `json:"paused"` // why it takes no new work; empty if it does
+	Until  *time.Time         `json:"until,omitempty"`
+	Usage  map[string]float64 `json:"usage"` // how much of each limit is used, from 0 to 1
+}
+
+func (s *Server) Report(ctx context.Context, session string, st WorkerState) error {
+	if st.Usage == nil {
+		st.Usage = map[string]float64{}
+	}
+	return s.db.Tx(ctx, "report", func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, "update workers set paused = $2, paused_until = $3, usage = $4 where session = $1 and $1 <> '' and not revoked",
+			session, st.Paused, st.Until, st.Usage)
+		if err == nil && tag.RowsAffected() == 0 {
+			return refuse(CodeReplaced, "this worker was revoked, or connected again from somewhere else")
+		}
+		return err
+	})
+}
+
+// Doing records what an agent is busy with, for Tyler to see.
+func (s *Server) Doing(ctx context.Context, session, token, text string) error {
+	if r := []rune(text); len(r) > 200 {
+		text = string(r[:200])
+	}
+	return s.db.Tx(ctx, "doing", func(tx pgx.Tx) error {
+		a, err := s.authorize(ctx, tx, session, token)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, "update attempts set doing = $2 where id = $1 and ended_at is null", a.ID, text)
+		return err
+	})
+}
+
+// Files writes the code that a job works from, as a tar archive.
+func (s *Server) Files(ctx context.Context, session, token string, w io.Writer) error {
+	var project int64
+	var base string
+	err := s.db.Tx(ctx, "files", func(tx pgx.Tx) error {
+		a, err := s.authorize(ctx, tx, session, token)
+		if err != nil {
+			return err
+		}
+		if a.Outcome != nil {
+			return refuse(CodeRevoked, "this job is over")
+		}
+		return tx.QueryRow(ctx, "select r.project_id, a.base from attempts a join pieces p on p.id = a.piece_id join runs r on r.id = p.run_id where a.id = $1", a.ID).
+			Scan(&project, &base)
+	})
+	if err != nil {
+		return err
+	}
+	if base == "" || s.cfg.Repos == nil {
+		return refuse("no_code", "this job is not about code")
+	}
+	return s.cfg.Repos.Files(ctx, project, base, w)
+}
+
+// Fetch brings every clone up to date. A repository that cannot be reached is
+// reported, and the rest go on.
+func (s *Server) Fetch(ctx context.Context) error {
+	if s.cfg.Repos == nil {
+		return nil
+	}
+	type project struct {
+		ID          int64
+		Repo, Trunk string
+	}
+	var all []project
+	if err := s.db.Tx(ctx, "projects", func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, "select id, repo, trunk from projects where repo <> '' order by id")
+		if err != nil {
+			return err
+		}
+		all, err = pgx.CollectRows(rows, pgx.RowToStructByPos[project])
+		return err
+	}); err != nil {
+		return err
+	}
+	var errs []error
+	for _, p := range all {
+		if _, err := s.cfg.Repos.Refresh(ctx, p.ID, p.Repo, p.Trunk); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", p.Repo, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (s *Server) authorize(ctx context.Context, tx pgx.Tx, session, token string) (*attempt, error) {
@@ -501,9 +665,10 @@ func (s *Server) Sweep(ctx context.Context) error {
 
 // Loop sweeps and runs tests until ctx ends.
 func (s *Server) Loop(ctx context.Context, sweepEvery, testEvery time.Duration) {
-	sweep, test := time.NewTicker(sweepEvery), time.NewTicker(testEvery)
+	sweep, test, fetch := time.NewTicker(sweepEvery), time.NewTicker(testEvery), time.NewTicker(30*time.Second)
 	defer sweep.Stop()
 	defer test.Stop()
+	defer fetch.Stop()
 	report := func(what string, err error) {
 		if err != nil && ctx.Err() == nil && !errors.Is(err, store.ErrCrashed) {
 			slog.Error(what, "error", err)
@@ -515,6 +680,8 @@ func (s *Server) Loop(ctx context.Context, sweepEvery, testEvery time.Duration) 
 			return
 		case <-sweep.C:
 			report("sweep", s.Sweep(ctx))
+		case <-fetch.C:
+			report("fetch", s.Fetch(ctx))
 		case <-test.C:
 			for {
 				did, err := s.TestStep(ctx)

@@ -4,11 +4,32 @@ An autonomous agent swarm harness. It takes a goal of any size, splits it into p
 
 Named after the sled dog of the 1925 serum run.
 
-Status: stage 1b, tasks 1 to 3. You talk a spec through with a planner and sign it off, and Balto builds it as one piece, up to Accepted. The agents are fake: they call no model and cost nothing. The design is in [docs/design.md](docs/design.md).
+Status: stage 2a, tasks 1 to 4. You can talk a change to a Go repository through with a real planner, and sign it off. Nothing can build it yet. Toy projects still go the whole way with fake agents. The design is in [docs/design.md](docs/design.md).
 
-## Try it
+## Talk to the planner about real code
 
-Needs Go 1.26 and Docker. Balto keeps its own Postgres in a container called `balto-postgres`, or uses the one in `BALTO_DATABASE_URL`.
+Needs Go 1.26, Docker, and Claude Code, logged in to your subscription. Balto keeps its own Postgres in a container called `balto-postgres`, or uses the one in `BALTO_DATABASE_URL`.
+
+```
+go build ./cmd/balto
+./balto serve                                       # leave this running
+
+# in a second terminal
+export BALTO_WORKER_TOKEN=$(./balto worker add laptop)
+./balto worker --config examples/claude-worker.json # leave this running
+
+# in a third
+./balto project create balto --repo ~/tk/balto
+./balto plan balto
+```
+
+The planner reads the newest commit on `main`, not uncommitted changes. `/spec` shows the spec, `/sign-off` hands it over, and `./balto changes balto` shows what the analyst made of it. `./balto usage` shows what it used of your plan. Balto stops taking work at 70%; `keep_for_me_percent` in the worker's file changes that.
+
+Claude Code runs with all of its own tools off. Its transcripts are kept for 90 days in `~/.local/share/balto/claude/transcripts`.
+
+## Try it with toys
+
+This costs nothing. The agents are scripts.
 
 ```
 go build ./cmd/balto
@@ -23,7 +44,7 @@ export BALTO_WORKER_TOKEN=$(./balto worker add laptop)
 ./balto plan demo
 ```
 
-Until stage 2 the planner is a script. It understands:
+Here the planner is a script. It understands:
 
 | Say | What happens |
 |---|---|

@@ -17,6 +17,7 @@ type (
 	ConnectRequest struct {
 		Protocol int       `json:"protocol"`
 		Models   []m.Model `json:"models"`
+		Can      []Can     `json:"can"`
 	}
 	ConnectReply struct {
 		Session string `json:"session"`
@@ -43,11 +44,14 @@ type (
 		Tool    string          `json:"tool"`
 		Args    json.RawMessage `json:"args"`
 	}
-	EndedRequest struct {
+	ReportRequest struct {
+		Session string      `json:"session"`
+		State   WorkerState `json:"state"`
+	}
+	DoingRequest struct {
 		Session string `json:"session"`
 		Token   string `json:"token"`
-		Why     string `json:"why"`
-		Detail  string `json:"detail"`
+		Text    string `json:"text"`
 	}
 )
 
@@ -68,6 +72,10 @@ type (
 	RunRequest   struct {
 		Run    int64
 		Action string
+	}
+	AllowRequest struct {
+		Run  int64
+		More int
 	}
 	PieceRequest struct {
 		Piece    int64
@@ -120,7 +128,7 @@ func (s *Server) WorkerHandler() http.Handler {
 	mux := http.NewServeMux()
 	handle(mux, "/worker/connect", func(r *http.Request, q ConnectRequest) (ConnectReply, error) {
 		token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		session, err := s.Connect(r.Context(), token, q.Protocol, q.Models)
+		session, err := s.Connect(r.Context(), token, q.Protocol, q.Models, q.Can...)
 		return ConnectReply{session}, err
 	})
 	handle(mux, "/worker/claim", func(r *http.Request, q ClaimRequest) (ClaimReply, error) {
@@ -135,9 +143,51 @@ func (s *Server) WorkerHandler() http.Handler {
 		return s.Tool(r.Context(), q.Session, q.Token, q.CallID, q.Tool, q.Args)
 	})
 	handle(mux, "/worker/ended", func(r *http.Request, q EndedRequest) (Empty, error) {
-		return Empty{}, s.Ended(r.Context(), q.Session, q.Token, q.Why, q.Detail)
+		return Empty{}, s.Ended(r.Context(), q)
 	})
+	handle(mux, "/worker/report", func(r *http.Request, q ReportRequest) (Empty, error) {
+		return Empty{}, s.Report(r.Context(), q.Session, q.State)
+	})
+	handle(mux, "/worker/doing", func(r *http.Request, q DoingRequest) (Empty, error) {
+		return Empty{}, s.Doing(r.Context(), q.Session, q.Token, q.Text)
+	})
+	mux.HandleFunc("POST /worker/files", s.serveFiles)
 	return mux
+}
+
+// serveFiles sends an archive, which is why it cannot use handle. A failure halfway
+// breaks the connection, so that the worker never mistakes part of it for the whole.
+func (s *Server) serveFiles(w http.ResponseWriter, r *http.Request) {
+	var q DoingRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&q); err != nil {
+		reply(w, http.StatusBadRequest, ErrorReply{refuse("bad_request", "cannot read this request: %v", err)})
+		return
+	}
+	out := &started{ResponseWriter: w}
+	err := s.Files(r.Context(), q.Session, q.Token, out)
+	var e *Error
+	switch {
+	case err == nil:
+	case out.yes:
+		slog.Error("sending files failed", "error", err)
+		panic(http.ErrAbortHandler)
+	case errors.As(err, &e):
+		reply(w, http.StatusConflict, ErrorReply{e})
+	default:
+		slog.Error("sending files failed", "error", err)
+		reply(w, http.StatusServiceUnavailable, ErrorReply{refuse("server_error", "the server could not do this now")})
+	}
+}
+
+// started remembers whether anything has been sent.
+type started struct {
+	http.ResponseWriter
+	yes bool
+}
+
+func (s *started) Write(p []byte) (int, error) {
+	s.yes = true
+	return s.ResponseWriter.Write(p)
 }
 
 // OperatorHandler serves Tyler's commands. It has no login of its own, so it
@@ -147,8 +197,12 @@ func (s *Server) OperatorHandler() http.Handler {
 	named := func(fn func(context.Context, string) error) func(*http.Request, NameRequest) (Empty, error) {
 		return func(r *http.Request, q NameRequest) (Empty, error) { return Empty{}, fn(r.Context(), q.Name) }
 	}
-	handle(mux, "/op/project/create", func(r *http.Request, q NameRequest) (IDReply, error) {
-		id, err := s.CreateProject(r.Context(), q.Name)
+	handle(mux, "/op/usage", func(r *http.Request, _ Empty) (Usage, error) { return s.Usage(r.Context()) })
+	handle(mux, "/op/run/allow", func(r *http.Request, q AllowRequest) (Empty, error) {
+		return Empty{}, s.Allow(r.Context(), q.Run, q.More)
+	})
+	handle(mux, "/op/project/create", func(r *http.Request, q ProjectRequest) (IDReply, error) {
+		id, err := s.AddProject(r.Context(), q)
 		return IDReply{id}, err
 	})
 	handle(mux, "/op/worker/add", func(r *http.Request, q NameRequest) (TokenReply, error) {

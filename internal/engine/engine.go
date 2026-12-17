@@ -28,6 +28,7 @@ type Piece struct {
 	ID, RunID, ProjectID   int64
 	SpecID                 int64  // the latest version; 0 if a conversation has none yet
 	Kind                   string // goal, or plan for a conversation
+	Work                   string // the project's kind of work
 	RunStatus, Guidance    string
 	Snap                   m.Snapshot
 	PlanID, TestsAttempt   *int64
@@ -41,8 +42,8 @@ type Piece struct {
 // always taken in the order project, run, piece, job.
 func Lock(ctx context.Context, tx pgx.Tx, id int64, whole bool) (*Piece, error) {
 	p := &Piece{ID: id}
-	err := tx.QueryRow(ctx, `select r.id, r.project_id from pieces p join runs r on r.id = p.run_id where p.id = $1`, id).
-		Scan(&p.RunID, &p.ProjectID)
+	err := tx.QueryRow(ctx, `select r.id, r.project_id, j.kind from pieces p join runs r on r.id = p.run_id join projects j on j.id = r.project_id where p.id = $1`, id).
+		Scan(&p.RunID, &p.ProjectID, &p.Work)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
@@ -77,8 +78,9 @@ func Lock(ctx context.Context, tx pgx.Tx, id int64, whole bool) (*Piece, error) 
 	}
 	if p.Kind == "plan" {
 		s.Judged = nil
-		if err := tx.QueryRow(ctx, `select exists (select from pieces o join runs r on r.id = o.run_id
-			where r.project_id = $1 and o.kind = 'goal' and o.state <> 'withdrawn')`, p.ProjectID).Scan(&s.Change); err != nil {
+		// A repository may hold work that Balto has no record of, so it always counts as a change.
+		if err := tx.QueryRow(ctx, `select exists (select from projects where id = $1 and kind <> 'toy') or exists (select from pieces o
+			join runs r on r.id = o.run_id where r.project_id = $1 and o.kind = 'goal' and o.state <> 'withdrawn')`, p.ProjectID).Scan(&s.Change); err != nil {
 			return nil, err
 		}
 	}

@@ -73,7 +73,7 @@ func think(v server.PieceView) (spec server.Spec, changed bool, reply string, re
 		if x.ID <= v.Answered || x.Author == "planner" || x.Author == "balto" {
 			continue
 		}
-		if x.Author != "tyler" {
+		if x.Author != "user" {
 			said = append(said, fmt.Sprintf("The %s says:\n%s\nHow do you want to settle that?", x.Author, x.Body))
 			continue
 		}

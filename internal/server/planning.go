@@ -18,7 +18,7 @@ import (
 // Message is one thing said in a conversation.
 type Message struct {
 	ID     int64     `json:"id"`
-	Author string    `json:"author"` // tyler, planner, auditor, analyst or balto
+	Author string    `json:"author"` // tyler (agents see "user"), planner, auditor, analyst or balto
 	Body   string    `json:"body"`
 	At     time.Time `json:"at"`
 }
@@ -134,6 +134,11 @@ func (c *call) getConversation(ctx context.Context) (v PieceView, err error) {
 		v.Guidance = c.p.Guidance
 		if v.Messages, err = messages(ctx, c.tx, c.p.ID); err != nil || len(v.Messages) == 0 {
 			return
+		}
+		for i := range v.Messages {
+			if v.Messages[i].Author == "tyler" {
+				v.Messages[i].Author = "user" // no need to tell a model provider who it is
+			}
 		}
 		if err = c.tx.QueryRow(ctx, "select coalesce(max(seen), 0) from attempts where piece_id = $1 and duty = 'plan' and outcome = 'done'", c.p.ID).
 			Scan(&v.Answered); err != nil {
@@ -272,7 +277,13 @@ type ChangeItem struct {
 	Piece       int64  `json:"piece,omitempty"`       // the existing feature: its piece,
 	Existing    int    `json:"existing,omitempty"`    // and its requirement there
 	Why         string `json:"why,omitempty"`
+
+	// Code that Balto has no record of building has no pieces. It is named by where it is.
+	Paths []string `json:"paths,omitempty"`
 }
+
+// recorded reports whether an item is about a feature that Balto built.
+func (i ChangeItem) recorded() bool { return i.Piece != 0 || i.Existing != 0 }
 
 // Clash is an earlier requirement that the new spec contradicts without saying so.
 type Clash struct {
@@ -303,23 +314,30 @@ func find(fs []Feature, piece int64, number int) *Feature {
 
 // checkList makes sure that nothing is left out: every requirement of the new
 // spec, and every existing feature, must be accounted for.
-func checkList(l ChangeList, spec Spec, existing []Feature) *Error {
+func checkList(l ChangeList, spec Spec, existing []Feature, code bool) *Error {
 	covered, seen := map[int]bool{}, map[[2]int64]bool{}
 	for i, it := range l.Items {
 		n := i + 1
-		old := it.Piece != 0 || it.Existing != 0
+		old := it.recorded()
+		if len(it.Paths) > 0 && !code {
+			return refuse("bad_list", "item %d: only projects about code have paths", n)
+		}
+		byPath := code && !old && len(it.Paths) > 0
 		switch it.Action {
 		case "add":
 			if old || it.Requirement == 0 {
 				return refuse("bad_list", "item %d: add names a requirement of the new spec, and no existing feature", n)
 			}
 		case "change":
-			if !old || it.Requirement == 0 {
-				return refuse("bad_list", "item %d: change names an existing feature and the requirement that replaces it", n)
+			if !(old || byPath) || it.Requirement == 0 {
+				return refuse("bad_list", "item %d: change names an existing feature, or the paths of existing code, and the requirement that replaces it", n)
 			}
 		case "remove", "keep":
-			if !old {
-				return refuse("bad_list", "item %d: %s names an existing feature", n, it.Action)
+			if !old && !byPath {
+				return refuse("bad_list", "item %d: %s names an existing feature, or the paths of existing code", n, it.Action)
+			}
+			if byPath && it.Action == "remove" && it.Requirement == 0 {
+				return refuse("bad_list", "item %d: say which requirement asks for this code to be removed", n)
 			}
 		default:
 			return refuse("bad_list", "item %d: an action is add, change, remove or keep", n)
@@ -381,8 +399,22 @@ func (c *call) submitChanges(ctx context.Context, args []byte) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if e := checkList(in, spec, existing); e != nil {
+	code := c.p.Work != "toy"
+	if e := checkList(in, spec, existing, code); e != nil {
 		return nil, e
+	}
+	if code {
+		var base string
+		if err := c.tx.QueryRow(ctx, "select base from attempts where id = $1", c.a.ID).Scan(&base); err != nil {
+			return nil, err
+		}
+		for i, it := range in.Items {
+			for _, p := range it.Paths {
+				if it.Action != "add" && !c.s.cfg.Repos.Has(ctx, c.p.ProjectID, base, p) {
+					return nil, refuse("bad_list", "item %d: there is no %s in the project", i+1, p)
+				}
+			}
+		}
 	}
 	var id int64
 	if err := c.tx.QueryRow(ctx, "insert into change_lists (piece_id, attempt_id, spec_id, items, clashes, at) values ($1, $2, $3, $4, $5, $6) returning id",
@@ -512,7 +544,11 @@ func (s *Server) proceed(ctx context.Context, tx pgx.Tx, p *engine.Piece) error 
 			return err
 		}
 	}
-	if _, err := tx.Exec(ctx, "update runs set status = 'active' where id = $1", run); err != nil {
+	var most *int
+	if n := defaultAttempts; p.Work != "toy" {
+		most = &n
+	}
+	if _, err := tx.Exec(ctx, "update runs set status = 'active', max_attempts = $2 where id = $1", run, most); err != nil {
 		return err
 	}
 	piece, err := s.newGoal(ctx, tx, run, adds, p.PinnedSpec)
@@ -527,9 +563,10 @@ func (s *Server) proceed(ctx context.Context, tx pgx.Tx, p *engine.Piece) error 
 func (s *Server) applyChanges(ctx context.Context, tx pgx.Tx, p *engine.Piece, spec Spec, l *ChangeList) (Spec, error) {
 	adds := spec
 	adds.Requirements = nil
-	for _, it := range l.Items {
-		if it.Action == "add" {
-			r := spec.Requirements[it.Requirement-1]
+	for _, r := range spec.Requirements {
+		// To Balto, whatever is about code that it has no record of is new work. That
+		// includes what must stay as it is, since somebody has to make sure of it.
+		if slices.ContainsFunc(l.Items, func(it ChangeItem) bool { return it.Requirement == r.Number && !it.recorded() }) {
 			r.Number = 0
 			adds.Requirements = append(adds.Requirements, r)
 		}
@@ -546,7 +583,7 @@ func (s *Server) applyChanges(ctx context.Context, tx pgx.Tx, p *engine.Piece, s
 		affected[target] = true
 	}
 	for _, it := range l.Items {
-		if it.Action == "change" || it.Action == "remove" {
+		if it.recorded() && (it.Action == "change" || it.Action == "remove") {
 			affected[it.Piece] = true
 		}
 	}
@@ -641,7 +678,9 @@ type Conversation struct {
 	Change   bool        `json:"change"` // about a project that already has work in it
 	Target   *int64      `json:"target_run,omitempty"`
 	State    m.State     `json:"state"`
-	Waiting  string      `json:"waiting_for"` // you, planner, auditor, analyst or nobody
+	Waiting  string      `json:"waiting_for"`       // you, planner, auditor, analyst or nobody
+	Doing    string      `json:"doing,omitempty"`   // what that agent is busy with
+	Blocked  string      `json:"blocked,omitempty"` // why nobody has started on it
 	Draft    *Draft      `json:"draft,omitempty"`
 	Messages []Message   `json:"messages"`
 	Changes  *ChangeList `json:"changes,omitempty"`
@@ -867,6 +906,15 @@ func (s *Server) Conversation(ctx context.Context, project string) (c Conversati
 		default:
 			c.Waiting = "you"
 		}
+		if c.Waiting != "you" && c.Waiting != "nobody" {
+			err := tx.QueryRow(ctx, "select doing from attempts where piece_id = $1 and ended_at is null order by id desc limit 1", c.Piece).Scan(&c.Doing)
+			if errors.Is(err, pgx.ErrNoRows) {
+				c.Blocked, err = s.blocked(ctx, tx, c.Piece)
+			}
+			if err != nil {
+				return err
+			}
+		}
 		if c.Messages, err = messages(ctx, tx, c.Piece); err != nil {
 			return err
 		}
@@ -901,6 +949,47 @@ func (s *Server) Conversation(ctx context.Context, project string) (c Conversati
 	return
 }
 
+// blocked says why nobody has started on a piece's waiting jobs, or "".
+func (s *Server) blocked(ctx context.Context, tx pgx.Tx, piece int64) (why string, err error) {
+	now := s.now()
+	var duty, kind, outage string
+	var ready time.Time
+	err = tx.QueryRow(ctx, `select j.duty, w.kind, j.ready_at, coalesce((select reason from attempts where job_id = j.id and outcome = 'outage' order by id desc limit 1), '')
+		from jobs j join pieces p on p.id = j.piece_id join runs r on r.id = p.run_id join projects w on w.id = r.project_id
+		where j.piece_id = $1 and j.status = 'ready' order by j.id limit 1`, piece).Scan(&duty, &kind, &ready, &outage)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	if outage != "" {
+		return "an agent could not run: " + outage, nil
+	}
+	if now.Sub(ready) < 5*time.Second {
+		return "", nil
+	}
+	rows, err := tx.Query(ctx, `select paused, paused_until from workers v where not revoked and last_seen > $1
+		and exists (select from worker_can c where c.worker_id = v.id and c.kind = $2 and c.duty in ('', $3)) order by paused`, now.Add(-s.cfg.Silence), kind, duty)
+	if err != nil {
+		return "", err
+	}
+	n, why := 0, ""
+	var paused string
+	var until *time.Time
+	_, err = pgx.ForEachRow(rows, []any{&paused, &until}, func() error {
+		if n++; n == 1 && paused != "" {
+			if why = paused; until != nil {
+				why += "; it goes on at " + until.Local().Format("15:04 on 2 January")
+			}
+		}
+		return nil
+	})
+	if n == 0 {
+		why = fmt.Sprintf("no connected worker can do this (%s, for %s work)", strings.ReplaceAll(duty, "_", " "), kind)
+	}
+	return why, err
+}
+
 // Need is something that cannot go on without Tyler.
 type Need struct {
 	Project string    `json:"project"`
@@ -926,16 +1015,49 @@ func (s *Server) Needs(ctx context.Context) (needs []Need, err error) {
 		if needs, err = pgx.CollectRows(rows, pgx.RowToStructByPos[Need]); err != nil {
 			return err
 		}
-		var since *time.Time
-		if err := tx.QueryRow(ctx, `select min(j.ready_at) from jobs j join pieces p on p.id = j.piece_id join runs r on r.id = p.run_id
-			where j.status = 'ready' and j.ready_at < $1 and r.status in ('active', 'planning')
-			and not exists (select from workers where not revoked and last_seen > $2)`, s.now().Add(-10*time.Second), s.now().Add(-s.cfg.Silence)).Scan(&since); err != nil {
+		if err := s.waiting(ctx, tx, &needs); err != nil {
 			return err
-		}
-		if since != nil {
-			needs = append(needs, Need{What: "there is work to do, but no worker is connected", Do: "balto worker --config FILE", Since: *since})
 		}
 		return nil
 	})
 	return
+}
+
+// waiting adds the work that nobody can start on, and the runs that have used up their agent runs.
+func (s *Server) waiting(ctx context.Context, tx pgx.Tx, needs *[]Need) error {
+	rows, err := tx.Query(ctx, `select w.name, p.id, min(j.ready_at) from jobs j join pieces p on p.id = j.piece_id join runs r on r.id = p.run_id join projects w on w.id = r.project_id
+		where j.status = 'ready' and r.status in ('active', 'planning') and (j.ready_at < $1 or exists (select from attempts where job_id = j.id and outcome = 'outage'))
+		group by w.name, p.id order by 3`, s.now().Add(-10*time.Second))
+	if err != nil {
+		return err
+	}
+	type idle struct {
+		Project string
+		Piece   int64
+		Since   time.Time
+	}
+	waiting, err := pgx.CollectRows(rows, pgx.RowToStructByPos[idle])
+	if err != nil {
+		return err
+	}
+	said := map[string]bool{}
+	for _, w := range waiting {
+		why, err := s.blocked(ctx, tx, w.Piece)
+		if err != nil {
+			return err
+		}
+		if why != "" && !said[why] {
+			said[why] = true
+			*needs = append(*needs, Need{Project: w.Project, Piece: w.Piece, What: why, Do: "balto status shows the workers", Since: w.Since})
+		}
+	}
+	rows, err = tx.Query(ctx, `select w.name, 0::bigint, 'run ' || r.id || ' has used its ' || r.max_attempts || ' agent runs', 'balto run allow ' || r.id || ' 20', r.created_at
+		from runs r join projects w on w.id = r.project_id where r.status = 'active'
+		and r.max_attempts <= (select count(*) from attempts a join pieces g on g.id = a.piece_id where g.run_id = r.id and g.kind = 'goal') order by r.id`)
+	if err != nil {
+		return err
+	}
+	over, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Need])
+	*needs = append(*needs, over...)
+	return err
 }

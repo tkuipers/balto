@@ -13,7 +13,6 @@ import (
 
 	"balto/internal/engine"
 	m "balto/internal/machine"
-	"balto/internal/toy"
 )
 
 // Answer is what every tool call returns.
@@ -461,8 +460,11 @@ func (c *call) runExamples(ctx context.Context, args json.RawMessage) (any, erro
 	if e := decode(args, &in); e != nil {
 		return nil, e
 	}
-	sol, err := toy.ParseSolution(in.Solution)
+	k, err := c.s.kind(c.p.Work)
 	if err != nil {
+		return nil, err
+	}
+	if err := k.CheckSolution(in.Solution); err != nil {
 		return nil, refuse("bad_arguments", "%v", err)
 	}
 	tests, err := c.examples(ctx)
@@ -470,13 +472,17 @@ func (c *call) runExamples(ctx context.Context, args json.RawMessage) (any, erro
 		return nil, err
 	}
 	out := []ExampleResult{}
+	bodies := []json.RawMessage{}
 	for _, t := range tests {
-		body, err := toy.ParseTest(t.Body)
-		if err != nil {
-			return nil, err
-		}
-		f, got := toy.Run(sol, body, 0)
-		out = append(out, ExampleResult{t, f == "", f, got})
+		bodies = append(bodies, t.Body)
+	}
+	runs, err := k.Run(ctx, in.Solution, bodies, 1)
+	if err != nil {
+		return nil, err
+	}
+	for i, t := range tests {
+		o := runs[i][0]
+		out = append(out, ExampleResult{t, o.Failure == "", o.Failure, o.Got})
 	}
 	return map[string]any{"examples": out}, nil
 }
@@ -520,6 +526,10 @@ func (c *call) submitTests(ctx context.Context, args json.RawMessage) (any, erro
 	if e := decode(args, &in); e != nil {
 		return nil, e
 	}
+	k, err := c.s.kind(c.p.Work)
+	if err != nil {
+		return nil, err
+	}
 	tested, _, err := c.tested(ctx)
 	if err != nil {
 		return nil, err
@@ -543,7 +553,7 @@ func (c *call) submitTests(ctx context.Context, args json.RawMessage) (any, erro
 		if !slices.Contains(tested, t.Requirement) {
 			return nil, refuse("bad_arguments", "test %d: there is no tested requirement %d", i+1, t.Requirement)
 		}
-		if _, err := toy.ParseTest(t.Body); err != nil {
+		if err := k.CheckTest(t.Body); err != nil {
 			return nil, refuse("bad_arguments", "test %d: %v", i+1, err)
 		}
 		covered[t.Requirement] = true
@@ -620,6 +630,10 @@ func (c *call) submitWrongAnswers(ctx context.Context, args json.RawMessage) (an
 	if e := decode(args, &in); e != nil {
 		return nil, e
 	}
+	k, err := c.s.kind(c.p.Work)
+	if err != nil {
+		return nil, err
+	}
 	tested, _, err := c.tested(ctx)
 	if err != nil {
 		return nil, err
@@ -629,12 +643,8 @@ func (c *call) submitWrongAnswers(ctx context.Context, args json.RawMessage) (an
 		if !slices.Contains(tested, a.Requirement) {
 			return nil, refuse("bad_arguments", "answer %d: there is no tested requirement %d", i+1, a.Requirement)
 		}
-		sol, err := toy.ParseSolution(a.Solution)
-		if err != nil {
+		if err := k.CheckWrong(a.Solution); err != nil {
 			return nil, refuse("bad_arguments", "answer %d: %v", i+1, err)
-		}
-		if !sol.Steady() {
-			return nil, refuse("bad_arguments", "answer %d: a wrong answer must always behave the same way", i+1)
 		}
 		covered[a.Requirement] = true
 		if _, err := c.tx.Exec(ctx, "insert into wrong_answers (piece_id, attempt_id, requirement, solution) values ($1, $2, $3, $4)",
@@ -655,7 +665,11 @@ func (c *call) submitResult(ctx context.Context, args json.RawMessage) (any, err
 	if e := decode(args, &in); e != nil {
 		return nil, e
 	}
-	if _, err := toy.ParseSolution(in.Solution); err != nil {
+	k, err := c.s.kind(c.p.Work)
+	if err != nil {
+		return nil, err
+	}
+	if err := k.CheckSolution(in.Solution); err != nil {
 		return nil, refuse("bad_arguments", "%v", err)
 	}
 	var id int64

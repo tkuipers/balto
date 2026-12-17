@@ -105,7 +105,7 @@ func (s *sim) advance(w *simWorker, i int) {
 	a := w.agents[i]
 	q, more := <-a.ask
 	if !more {
-		s.must(s.Ended(ctx, w.session, a.job.Token, server.EndFinished, ""), "ended")
+		s.must(s.Ended(ctx, server.EndedRequest{Session: w.session, Token: a.job.Token, Why: server.EndFinished}), "ended")
 		s.drop(w, i)
 		return
 	}

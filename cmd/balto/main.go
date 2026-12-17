@@ -11,11 +11,14 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"balto/internal/claude"
 	"balto/internal/client"
 	"balto/internal/server"
 )
@@ -25,7 +28,9 @@ const usage = `Usage:
   balto worker add NAME                     register a worker and print its token
   balto worker revoke NAME                  cancel a worker's token
   balto worker --config FILE                run a worker
-  balto project create NAME
+  balto project create NAME                 for toy work
+  balto project create NAME --repo PATH [--trunk main]
+                                            for a Go repository
   balto plan PROJECT                        talk to the planner; leave and come back any time
   balto plan PROJECT --say TEXT             say one thing, and wait for the answer
   balto plan PROJECT --spec [--json]        the spec as it stands
@@ -37,6 +42,8 @@ const usage = `Usage:
   balto changes PROJECT [--json]            what the analyst made of your last change
   balto needs [--json]                      everything waiting for you
   balto run pause|resume|stop|cancel RUN
+  balto run allow RUN N                     let a run have N more agent runs
+  balto usage [--json]                      what the agents have used
   balto status [--json]
   balto piece ID [--json]                   one piece and everything that happened to it
   balto piece retry ID [GUIDANCE]           let a stuck piece try again
@@ -95,10 +102,14 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		}
 		return runWorker(ctx, *config)
 	case "project":
-		if len(args) != 2 || args[0] != "create" {
+		return project(ctx, args)
+	case "usage":
+		return usageCommand(ctx, args, out)
+	case "agent-tools": // started by an agent, not by Tyler
+		if len(args) != 1 {
 			return errUsage
 		}
-		return op(ctx, "/op/project/create", server.NameRequest{Name: args[1]}, &server.IDReply{})
+		return claude.Bridge(args[0], os.Stdin, out)
 	case "plan":
 		return plan(ctx, args, stdin, out)
 	case "changes":
@@ -141,7 +152,78 @@ func readJSON(path string, v any) error {
 	return nil
 }
 
+func project(ctx context.Context, args []string) error {
+	if len(args) < 2 || args[0] != "create" {
+		return errUsage
+	}
+	q := server.ProjectRequest{Name: args[1]}
+	f := flag.NewFlagSet("project", flag.ContinueOnError)
+	f.SetOutput(io.Discard)
+	f.StringVar(&q.Repo, "repo", "", "")
+	f.StringVar(&q.Trunk, "trunk", "main", "")
+	if f.Parse(args[2:]) != nil || f.NArg() > 0 || strings.HasPrefix(q.Name, "-") {
+		return errUsage
+	}
+	// The server runs in another folder, so a path must be a full one.
+	if q.Repo != "" && !strings.Contains(q.Repo, "://") && !strings.Contains(q.Repo, "@") {
+		path, err := filepath.Abs(q.Repo)
+		if err != nil {
+			return err
+		}
+		q.Repo = path
+	}
+	return op(ctx, "/op/project/create", q, &server.IDReply{})
+}
+
+func usageCommand(ctx context.Context, args []string, out io.Writer) error {
+	args, asJSON := wantJSON(args)
+	if len(args) > 0 {
+		return errUsage
+	}
+	var u server.Usage
+	if err := op(ctx, "/op/usage", server.Empty{}, &u); err != nil {
+		return err
+	}
+	if asJSON {
+		return printJSON(out, u)
+	}
+	for _, l := range u.Limits {
+		names := []string{}
+		for k := range l.Used {
+			names = append(names, k)
+		}
+		slices.Sort(names)
+		for _, k := range names {
+			fmt.Fprintf(out, "%s: %.0f%% of the %s limit\n", clean(l.Worker), l.Used[k]*100, strings.ReplaceAll(k, "_", "-"))
+		}
+		if l.Paused != "" {
+			fmt.Fprintf(out, "    paused: %s\n", clean(l.Paused))
+		}
+	}
+	if len(u.Lines) == 0 {
+		fmt.Fprintln(out, "No agent has run yet.")
+		return nil
+	}
+	fmt.Fprintf(out, "\n%-12s %4s  %-18s %-22s %5s %9s %9s %9s\n", "project", "run", "duty", "model", "times", "read", "written", "API price")
+	total := 0.0
+	for _, l := range u.Lines {
+		total += l.CostUSD
+		fmt.Fprintf(out, "%-12s %4d  %-18s %-22s %5d %8dk %8dk %9s\n", clean(l.Project), l.Run, l.Duty, clean(l.Model), l.Times,
+			(l.Input+l.Cached+500)/1000, (l.Output+500)/1000, fmt.Sprintf("$%.2f", l.CostUSD))
+	}
+	fmt.Fprintf(out, "\nAt API prices this would cost $%.2f. A subscription is not billed for it.\n", total)
+	return nil
+}
+
 func runCommand(ctx context.Context, args []string) error {
+	if len(args) == 3 && args[0] == "allow" {
+		run, err1 := strconv.ParseInt(args[1], 10, 64)
+		more, err2 := strconv.Atoi(args[2])
+		if err1 != nil || err2 != nil {
+			return errUsage
+		}
+		return op(ctx, "/op/run/allow", server.AllowRequest{Run: run, More: more}, &server.Empty{})
+	}
 	if len(args) != 2 {
 		return errUsage
 	}
@@ -214,6 +296,9 @@ func status(ctx context.Context, args []string, out io.Writer) error {
 			state = "revoked"
 		} else if w.Live {
 			state = "connected"
+			if w.Paused != "" {
+				state = "paused, " + w.Paused
+			}
 		}
 		fmt.Fprintf(out, "worker %s: %s  %s\n", clean(w.Name), state, clean(strings.Join(w.Models, ", ")))
 	}

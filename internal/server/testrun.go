@@ -10,8 +10,8 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"balto/internal/engine"
+	"balto/internal/kind"
 	m "balto/internal/machine"
-	"balto/internal/toy"
 )
 
 type wrongAnswer struct {
@@ -27,18 +27,17 @@ type work struct {
 	TestsAttempt      *int64
 	Lease             int
 
-	solution toy.Solution
+	kind     kind.Kind
+	solution json.RawMessage
 	tests    []TestCase
-	bodies   []toy.Test
+	bodies   []json.RawMessage
 	wrong    []wrongAnswer
 	tested   []int
 }
 
-type outcome struct{ failure, got string }
-
 // findings is what a run found out. At most one of bad and failed is set.
 type findings struct {
-	results map[int64]outcome
+	results map[int64]kind.Outcome
 	unfit   map[int64]bool // auditor tests that give different results when repeated
 	bad     string         // what is wrong with the tests
 	failed  string         // what is wrong with the solution, safe to show impl
@@ -60,7 +59,15 @@ func (s *Server) TestStep(ctx context.Context) (bool, error) {
 	if err != nil || w == nil {
 		return false, err
 	}
-	return true, s.finishRun(ctx, w, w.run(s.cfg.LandingRepeats))
+	f, err := w.run(ctx, s.cfg.LandingRepeats)
+	if err != nil {
+		// The machinery failed, not the work. Another try gets another lease.
+		return true, errors.Join(err, s.db.Tx(ctx, "test requeue", func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, "update test_runs set status = 'queued' where id = $1 and lease = $2 and status = 'running'", w.ID, w.Lease)
+			return err
+		}))
+	}
+	return true, s.finishRun(ctx, w, f)
 }
 
 var errIdle = errors.New("no test run is waiting")
@@ -91,12 +98,13 @@ func (s *Server) claimRun(ctx context.Context) (*work, error) {
 }
 
 func (s *Server) load(ctx context.Context, tx pgx.Tx, w *work) error {
-	var raw json.RawMessage
-	if err := tx.QueryRow(ctx, "select solution from results where id = $1", w.Result).Scan(&raw); err != nil {
+	var work string
+	err := tx.QueryRow(ctx, `select r.solution, j.kind from results r join pieces p on p.id = r.piece_id
+		join runs u on u.id = p.run_id join projects j on j.id = u.project_id where r.id = $1`, w.Result).Scan(&w.solution, &work)
+	if err != nil {
 		return err
 	}
-	var err error
-	if w.solution, err = toy.ParseSolution(raw); err != nil {
+	if w.kind, err = s.kind(work); err != nil {
 		return err
 	}
 	// An audit run tries only that attempt's new tests.
@@ -112,11 +120,7 @@ func (s *Server) load(ctx context.Context, tx pgx.Tx, w *work) error {
 		return err
 	}
 	for _, t := range w.tests {
-		b, err := toy.ParseTest(t.Body)
-		if err != nil {
-			return err
-		}
-		w.bodies = append(w.bodies, b)
+		w.bodies = append(w.bodies, t.Body)
 	}
 	if rows, err = tx.Query(ctx, `select a.requirement, a.solution from wrong_answers a join pieces p on p.wrong_attempt = a.attempt_id
 		where p.id = $1 order by a.id`, w.Piece); err != nil {
@@ -134,55 +138,63 @@ func (s *Server) load(ctx context.Context, tx pgx.Tx, w *work) error {
 	return err
 }
 
-// run does the work without touching the database.
-func (w *work) run(landingRepeats int) findings {
-	f := findings{results: map[int64]outcome{}, unfit: map[int64]bool{}}
+// run does the work without touching the database. An error means that the tests
+// could not be run, and says nothing about the work.
+func (w *work) run(ctx context.Context, landingRepeats int) (findings, error) {
+	f := findings{results: map[int64]kind.Outcome{}, unfit: map[int64]bool{}}
 	if w.Purpose != "landing" {
-		if f.bad = w.testTheTests(&f); f.bad != "" {
-			return f
+		var err error
+		if f.bad, err = w.testTheTests(ctx, &f); f.bad != "" || err != nil {
+			return f, err
 		}
 	}
 	repeats := 1
 	if w.Purpose == "landing" {
 		repeats = landingRepeats
 	}
+	runs, err := w.kind.Run(ctx, w.solution, w.bodies, repeats)
+	if err != nil {
+		return f, err
+	}
 	var safe, full []string
 	for i, t := range w.tests {
 		if f.unfit[t.ID] {
 			continue
 		}
-		var o outcome
-		for n := 0; n < repeats && o.failure == ""; n++ {
-			o.failure, o.got = toy.Run(w.solution, w.bodies[i], n)
-		}
+		o := failed(runs[i])
 		f.results[t.ID] = o
-		if o.failure == "" {
+		if o.Failure == "" {
 			continue
 		}
-		all := fmt.Sprintf("requirement %d: %s (%s test %d: input %q should give %q, got %q)",
-			t.Requirement, o.failure, t.Kind, t.ID, w.bodies[i].Input, w.bodies[i].Expected, o.got)
+		all := fmt.Sprintf("requirement %d: %s (%s test %d: %s)", t.Requirement, o.Failure, t.Kind, t.ID, w.kind.Explain(t.Body, o))
 		full = append(full, all)
 		if t.Kind != "example" {
-			all = fmt.Sprintf("requirement %d: %s (hidden test)", t.Requirement, o.failure)
+			all = fmt.Sprintf("requirement %d: %s (hidden test)", t.Requirement, o.Failure)
 		}
 		safe = append(safe, all)
 	}
 	f.failed, f.detail = strings.Join(safe, "; "), strings.Join(full, "; ")
-	return f
+	return f, nil
+}
+
+// failed returns the first failure among a test's repeats, or its last pass.
+func failed(repeats []kind.Outcome) (o kind.Outcome) {
+	for _, o = range repeats {
+		if o.Failure != "" {
+			return
+		}
+	}
+	return
 }
 
 // testTheTests returns what is wrong with the tests, or "". QA sees the text, so
 // it must say nothing about the solution. In an audit run it only finds the
 // auditor's unfit tests, since those are not QA's to mend.
-func (w *work) testTheTests(f *findings) string {
-	answers := []toy.Solution{toy.Empty}
+func (w *work) testTheTests(ctx context.Context, f *findings) (string, error) {
+	answers := []json.RawMessage{w.kind.Empty()}
 	names := []string{"the empty answer"}
 	for _, a := range w.wrong {
-		sol, err := toy.ParseSolution(a.Solution)
-		if err != nil {
-			return err.Error()
-		}
-		answers = append(answers, sol)
+		answers = append(answers, a.Solution)
 		names = append(names, fmt.Sprintf("a wrong answer for requirement %d: %s", a.Requirement, a.Solution))
 	}
 	audit := w.Purpose == "audit"
@@ -191,26 +203,29 @@ func (w *work) testTheTests(f *findings) string {
 		covered[t.Requirement] = true
 	}
 	if r := missing(w.tested, covered); r != 0 && !audit {
-		return fmt.Sprintf("requirement %d has no test", r)
+		return fmt.Sprintf("requirement %d has no test", r), nil
 	}
 	for i, a := range answers {
+		runs, err := w.kind.Run(ctx, a, w.bodies, 2)
+		if err != nil {
+			return "", err
+		}
 		rejected := false
 		for j, t := range w.tests {
-			first, _ := toy.Run(a, w.bodies[j], 0)
-			second, _ := toy.Run(a, w.bodies[j], 1)
+			first, second := runs[j][0].Failure, runs[j][1].Failure
 			if first != second {
 				if !audit {
-					return fmt.Sprintf("test %d gives different results when repeated", t.ID)
+					return fmt.Sprintf("test %d gives different results when repeated", t.ID), nil
 				}
 				f.unfit[t.ID] = true
 			}
 			rejected = rejected || first != ""
 		}
 		if !rejected && !audit && len(w.tested) > 0 {
-			return "every test passes " + names[i]
+			return "every test passes " + names[i], nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 // question counts the hidden tests that failed, and reports whether one has now
@@ -218,7 +233,7 @@ func (w *work) testTheTests(f *findings) string {
 func question(ctx context.Context, tx pgx.Tx, w *work, f findings) (bool, error) {
 	var failed []int64
 	for _, t := range w.tests {
-		if t.Kind != "example" && f.results[t.ID].failure != "" {
+		if t.Kind != "example" && f.results[t.ID].Failure != "" {
 			failed = append(failed, t.ID)
 		}
 	}
@@ -247,7 +262,7 @@ func (s *Server) finishRun(ctx context.Context, w *work, f findings) error {
 			return err
 		}
 		for id, o := range f.results {
-			if _, err := tx.Exec(ctx, "insert into test_results values ($1, $2, $3, $4, $5)", w.ID, id, o.failure == "", o.failure, o.got); err != nil {
+			if _, err := tx.Exec(ctx, "insert into test_results values ($1, $2, $3, $4, $5)", w.ID, id, o.Failure == "", o.Failure, o.Got); err != nil {
 				return err
 			}
 		}

@@ -39,7 +39,7 @@ The core is a state machine fed by a weighted queue. Each piece of work moves th
 | Business analyst | When a project is changed, compares the signed-off spec with what is done and in progress. Lists the features to add, change or remove, what stays, and which work in progress is affected | Change the spec, or decide how anything is built | Strong |
 | Architect | For every piece, either splits it (child specs and the interfaces between them) or plans it. Reviews combined work as a whole | Approve results | Strong |
 | QA | Writes tests from the spec and interface | See the plan's approach or the solution | Strong |
-| Breaker | Writes deliberately wrong answers to prove the tests work, and the fakes that test the auditor | See the tests it is trying to fool, or tell the auditor anything | Strong |
+| Breaker | Writes deliberately wrong answers to prove the tests work, and the fakes that test the auditor. For code, it makes small breaking changes to the finished work | See the tests it is trying to fool, or tell the auditor anything | Strong |
 | Impl | Builds from the plan, and combines finished children | See hidden tests, edit any test or check setting, decide to split, or describe its own work for others | Strong |
 | Auditor | Reads each new spec cold for gaps, and checks the analyst's list. Reviews plans. Checks that tests ask only for what the spec says. Audits results with its own tests, first blind and then aimed at the solution. Judges what code cannot test. Confirms challenges. Settles disputes | Edit QA's tests or the solution. See the solution or QA's tests before its blind tests are locked | Strong |
 | Technical writer | Describes an accepted-quality result for others, within a fixed word limit | Change the solution, or see impl's reasoning and past attempts | Cheap |
@@ -169,7 +169,8 @@ A run is **planning**, **active**, **paused**, **finished** or **cancelled**. Pa
 1. **Design.** The architect plans the piece, or splits it. **One strong agent plus the checks is the default.** A split must give its reason: the piece is too large for one agent to hold, or it has already failed as one piece. An auditor reviews it: does it match the spec, is every requirement checkable, and is the interface small and clear? A split must include a table showing which child, or the combining step, meets each parent requirement. The server rejects one with gaps.
 2. **Build and test separately.**
    - **QA** writes *example* tests first, which go to impl straight away. It then writes *hidden* tests.
-   - **Breaker** writes wrong answers from the spec and interface: at least one for each requirement, breaking only that requirement.
+   - **Breaker** writes wrong answers from the spec and interface: at least one for each requirement, breaking only that requirement. **For code it works later**: once the solution passes its tests, it makes one small change for each requirement that breaks it, and the tests must catch every one.
+   - **For code, the plan includes empty versions** of the new functions, which compile but do nothing. So QA can write tests that compile before the feature exists, and those tests must fail on the empty version.
    - **Impl** builds from the plan. It is told that it will not see all the tests and must handle edge cases itself.
    When a piece returns to Building, only the roles whose work must change run again.
 3. **Test the tests.** Together, the tests must reject an empty answer and every wrong answer, and each test must give the same result when repeated. If they do not, QA fixes the tests or disputes the wrong answer. A test that something must *stay* true need not reject an empty answer. The server keeps a table of requirements against tests, and nothing can be accepted while a requirement has no check.
@@ -380,7 +381,7 @@ Each role gets only its own tools, and answers are filtered by role: impl can ne
 
 ### Agent adapters
 
-Claude Code, agy, Codex, and OpenRouter through an existing open-source agent such as OpenCode, so we do not write our own agent loop. Adapters turn off instruction files, hooks, plugins and personal settings, so every role works from the same house rules. Details are in R6.
+Claude Code, agy, Codex, and OpenRouter through an existing open-source agent such as OpenCode, so we do not write our own agent loop. Adapters turn off instruction files, hooks, plugins and personal settings, so every role works from the same house rules. **The agent program runs outside the container, with its own tools switched off.** It can use only the tools Balto gives it, and those work inside a container with no internet. Details are in R6.
 
 ### Deployment
 
@@ -443,6 +444,8 @@ Every state transition is tested with scripted fake agents, at no model cost. Th
    - **1a. One piece, start to finish**: database, states, queue, workers and leases.
    - **1b. Many pieces**: planning with Tyler, adding features and changing unfinished work, splitting, combining, dependencies, parking and getting unstuck.
    - **1c. When accepted work is wrong**: challenges, suspects, revoking and rechecks. Also changing finished work, which needs them.
+
+   **Stage 2a comes before the rest of 1b** ([plans/stage-2a.md](plans/stage-2a.md)): just enough of stage 2 for Balto to work on its own code. Balto then builds the rest of 1b, and what follows, itself.
 
    Test runs, behaviour comparison and link finding are scripted too. Planted fakes, money limits and the merge queue wait for stage 2.
 2. **Real agents**: Claude Code, agy, Codex and OpenRouter, including a real planner, and an analyst that can read a codebase Balto did not build. Adds the code profile, build environments and the merge queue. First on single pieces, then small trees. Includes a plain `watch` command showing live activity and the tree.

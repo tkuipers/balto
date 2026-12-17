@@ -1,6 +1,6 @@
 # Stage 2a: enough for Balto to build itself
 
-Status: waiting for Tyler's approval. No code yet.
+Status: approved by Tyler on 2026-12-17. Tasks 1 to 4 are built.
 
 ## What you get
 
@@ -47,9 +47,9 @@ If step 2 or 3 goes badly, we fix the loop before trying anything bigger.
 
 ## Changes to the design documents that this needs
 
-Not made yet. With your approval, I would:
+Made on 2026-12-17:
 
-- **design.md, section 16:** put stage 2a before the rest of 1b, and say that Balto builds the rest
+- **design.md, section 16:** puts stage 2a before the rest of 1b, and says that Balto builds the rest
 - **design.md, sections 4 and 6:** the breaker for code, and the empty versions in the plan
 - **design.md, section 11:** agents run outside the container, with only Balto's tools
 - **build-reference.md, R3 and R4:** the tools for files and commands, and how one piece lands
