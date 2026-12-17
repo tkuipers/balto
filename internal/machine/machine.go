@@ -11,7 +11,7 @@ type State string
 
 const (
 	// States of a conversation with the planner.
-	Talking      State = "talking"       // waiting for Tyler, or for the planner's reply
+	Talking      State = "talking"       // waiting for the user, or for the planner's reply
 	CheckingSpec State = "checking_spec" // an auditor is reading the spec cold
 	Ready        State = "ready"         // read, and waiting for the sign-off
 	Analysing    State = "analysing"     // signed off; working out what a change means
@@ -126,8 +126,8 @@ type Have struct {
 	Desc           bool
 
 	// For a conversation.
-	Replied bool // nothing that Tyler said is waiting for an answer
-	Signed  bool // Tyler has signed off on the version being read or analysed
+	Replied bool // nothing that the user said is waiting for an answer
+	Signed  bool // the user has signed off on the version being read or analysed
 	Changes bool
 }
 
@@ -139,7 +139,7 @@ type Snapshot struct {
 	Judged []int // numbers of the requirements that code cannot test
 	Change bool  // a conversation about a project that already has work in it
 	Late   bool  // the breaker breaks the finished solution, instead of writing wrong answers beforehand
-	Unread int   // how often an auditor has sent the spec back since Tyler last did something
+	Unread int   // how often an auditor has sent the spec back since the user last did something
 	Live   []JobKey
 	Have   Have
 }
@@ -212,9 +212,9 @@ type Event struct {
 	Kind Kind
 	Job  JobKey
 
-	More      bool // Answered, SaidReady: Tyler said more while the planner was answering
+	More      bool // Answered, SaidReady: the user said more while the planner was answering
 	Read      bool // SignedOff: an auditor has already read this version
-	Ask       bool // ChangesApproved: Tyler must decide something first
+	Ask       bool // ChangesApproved: the user must decide something first
 	NeedTests bool // RuledImpl, RuledTest: a requirement has no test left
 	NeedPlan  bool // Conflict: the plan no longer fits either
 }
@@ -310,7 +310,7 @@ func Want(s Snapshot) []JobKey {
 }
 
 // MaxReadings is how often an auditor may send a spec back before the planner
-// stops trying to settle it alone, and waits for Tyler (starting value).
+// stops trying to settle it alone, and waits for the user (starting value).
 const MaxReadings = 3
 
 // WantRun names the test run the server itself must do in this position, or "".
@@ -387,7 +387,7 @@ func Next(s Snapshot, e Event) (Decision, error) {
 		h.Wrong = h.Wrong && !s.Late
 		a.State = Building
 	}
-	// Tyler has signed off on a version that has been read.
+	// The user has signed off on a version that has been read.
 	proceed := func() {
 		h.Signed, h.Changes = true, false
 		if a.State = HandedOff; s.Change {
@@ -407,7 +407,7 @@ func Next(s Snapshot, e Event) (Decision, error) {
 			return refuse()
 		}
 		a.Unread = 0
-		if h.Signed = false; s.State == Stuck { // Tyler has stepped in, so everybody may try again
+		if h.Signed = false; s.State == Stuck { // the user has stepped in, so everybody may try again
 			h.Changes, a.Left, a.Failed, a.Lost = false, "", map[Role]int{}, 0
 		}
 		switch {

@@ -62,7 +62,7 @@ type Kind interface {
 const (
 	Pushed  = "pushed"
 	Moved   = "moved"   // somebody else was first; try again on the newest commit
-	Blocked = "blocked" // Tyler has to do something
+	Blocked = "blocked" // the user has to do something
 )
 
 // Lander is a kind of work that is landed on a trunk once it is accepted.

@@ -266,8 +266,16 @@ func TestLeavesSomeOfThePlan(t *testing.T) {
 	if !strings.Contains(st.Paused, "71% of the five-hour limit") || st.Until == nil || time.Until(*st.Until) > time.Hour {
 		t.Fatalf("%+v", st)
 	}
+	// A worker that starts again still knows.
+	again := &Adapter{Dir: a.Dir, Keep: a.Keep, Owner: a.Owner}
+	if err := again.Prepare(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := again.State(); got.Paused != st.Paused {
+		t.Errorf("after a restart: %+v", got)
+	}
 	l := a.limits["five_hour"]
-	l.resets = time.Now().Add(-time.Second)
+	l.Resets = time.Now().Add(-time.Second)
 	a.limits["five_hour"] = l
 	if st := a.State(); st.Paused != "" {
 		t.Fatalf("still paused after the reset: %+v", st)
@@ -370,7 +378,7 @@ print ` + okResult
 			}
 		}
 		c, _ := s.Conversation(ctx, "code")
-		t.Fatalf("it never became Tyler's turn: %+v", c)
+		t.Fatalf("it never became the user's turn: %+v", c)
 		return c
 	}
 	_, err = s.OpenConversation(ctx, server.OpenRequest{Project: "code"})
@@ -385,7 +393,7 @@ print ` + okResult
 		t.Fatal(files)
 	}
 	b, _ := os.ReadFile(files[0])
-	for text, want := range map[string]bool{"main.go:3:": true, "func main()": true, `\"author\":\"user\"`: true, "tyler": false, "Tyler": false} {
+	for text, want := range map[string]bool{"main.go:3:": true, "func main()": true, `\"author\":\"user\"`: true, "nobody@example.com": false} {
 		if strings.Contains(string(b), text) != want {
 			t.Errorf("%q in the planner's transcript: want %v\n%s", text, want, b)
 		}

@@ -51,6 +51,7 @@ type (
 	DoingRequest struct {
 		Session string `json:"session"`
 		Token   string `json:"token"`
+		Kind    string `json:"kind,omitempty"`
 		Text    string `json:"text"`
 	}
 )
@@ -81,7 +82,9 @@ type (
 		Piece    int64
 		Guidance string
 	}
-	Empty struct{}
+	AttemptRequest struct{ Attempt int64 }
+	TextReply      struct{ Text string }
+	Empty          struct{}
 )
 
 // ErrorReply is the body of every refused request.
@@ -149,7 +152,7 @@ func (s *Server) WorkerHandler() http.Handler {
 		return Empty{}, s.Report(r.Context(), q.Session, q.State)
 	})
 	handle(mux, "/worker/doing", func(r *http.Request, q DoingRequest) (Empty, error) {
-		return Empty{}, s.Doing(r.Context(), q.Session, q.Token, q.Text)
+		return Empty{}, s.Doing(r.Context(), q.Session, q.Token, q.Kind, q.Text)
 	})
 	mux.HandleFunc("POST /worker/files", s.serveFiles)
 	return mux
@@ -190,7 +193,7 @@ func (s *started) Write(p []byte) (int, error) {
 	return s.ResponseWriter.Write(p)
 }
 
-// OperatorHandler serves Tyler's commands. It has no login of its own, so it
+// OperatorHandler serves the user's commands. It has no login of its own, so it
 // must only ever listen on a socket that nobody else can open.
 func (s *Server) OperatorHandler() http.Handler {
 	mux := http.NewServeMux()
@@ -242,6 +245,13 @@ func (s *Server) OperatorHandler() http.Handler {
 	handle(mux, "/op/piece", func(r *http.Request, q PieceRequest) (PieceDetail, error) {
 		return s.Piece(r.Context(), q.Piece)
 	})
+	handle(mux, "/op/solution", func(r *http.Request, q PieceRequest) (TextReply, error) {
+		text, err := s.Solution(r.Context(), q.Piece)
+		return TextReply{text}, err
+	})
+	handle(mux, "/op/overview", func(r *http.Request, _ Empty) (Overview, error) { return s.Overview(r.Context()) })
+	handle(mux, "/op/desk", func(r *http.Request, q NameRequest) (DeskDetail, error) { return s.Desk(r.Context(), q.Name) })
+	handle(mux, "/op/agent", func(r *http.Request, q AttemptRequest) (AgentLog, error) { return s.AgentLog(r.Context(), q.Attempt) })
 	handle(mux, "/op/status", func(r *http.Request, _ Empty) (Status, error) { return s.Status(r.Context()) })
 	return mux
 }

@@ -62,7 +62,7 @@ func TestSealed(t *testing.T) {
 		"an address reached":   "timeout 3 bash -c 'echo > /dev/tcp/1.1.1.1/443'",
 		"the host reached":     "timeout 3 bash -c 'echo > /dev/tcp/172.17.0.1/22'",
 		"Docker's socket":      "ls /var/run/docker.sock",
-		"Tyler's home":         "ls /home/*/.claude",
+		"the user's home":      "ls /home/*/.claude",
 		"root":                 "test $(id -u) = 0",
 		"writing to the image": "touch /usr/bin/x",
 		"a way to root":        "grep -q 'CapBnd:.*[1-9a-f]' /proc/self/status",

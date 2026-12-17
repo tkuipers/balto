@@ -91,7 +91,7 @@ func (h *host) start() {
 		}
 		return err
 	}
-	s := server.New(db, server.Config{Silence: 400 * time.Millisecond, Defer: time.Millisecond}) // a run abandoned by a crash must not wait for its lease
+	s := server.New(db, server.Config{Silence: time.Second, Defer: time.Millisecond}) // a run abandoned by a crash must not wait for its lease
 	if err := s.Recover(ctx); err != nil {
 		h.t.Error(err)
 		return

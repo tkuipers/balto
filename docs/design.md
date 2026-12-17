@@ -401,6 +401,8 @@ The TUI controls the swarm. The web view only watches it. Anything private is se
 
 The main way to use Balto, built in Go with Bubble Tea v2. Tyler approves mockups before any TUI code is written. Its screens are Projects, Start a run, Tree, Piece, Agents, Needs you, Health, and Workers and models. Each finished run gets a report: how each requirement was checked, what was delivered, known limits, assumptions and cost. Every action also exists as a plain command. The screens are described in R7.
 
+The main screen is about the whole swarm, not one piece: a desk for each role with the work at it and waiting for it, the queue, what needs Tyler, and how much of the plan is used. The swarm should mostly run unattended, so its first line says whether anything needs Tyler. Desks, pieces and conversations open from there.
+
 ### TUI over SSH
 
 `ssh` to the server opens the TUI directly, with nothing to install. Keys only, and only post-quantum hybrids, with no fallback; this needs OpenSSH 10.6 or newer on the connecting machine. A session gets the TUI or one of Balto's own commands: no shell, file transfer or port forwarding. Keys come from environment variables, so it works in Kubernetes. Details are in R7.
@@ -448,8 +450,8 @@ Every state transition is tested with scripted fake agents, at no model cost. Th
    **Stage 2a comes before the rest of 1b** ([plans/stage-2a.md](plans/stage-2a.md)): just enough of stage 2 for Balto to work on its own code. Balto then builds the rest of 1b, and what follows, itself.
 
    Test runs, behaviour comparison and link finding are scripted too. Planted fakes, money limits and the merge queue wait for stage 2.
-2. **Real agents**: Claude Code, agy, Codex and OpenRouter, including a real planner, and an analyst that can read a codebase Balto did not build. Adds the code profile, build environments and the merge queue. First on single pieces, then small trees. Includes a plain `watch` command showing live activity and the tree.
-3. **TUI**, locally and over SSH.
+2. **Real agents**: Claude Code, agy, Codex and OpenRouter, including a real planner, and an analyst that can read a codebase Balto did not build. Adds the code profile, build environments and the merge queue. First on single pieces, then small trees. The local TUI was built first, so that Balto can be watched and given work: the main screen, a desk, a piece, and planning.
+3. **The rest of the TUI**: the tree, health, and access over SSH.
 4. **Web view**: the public site.
 5. **Scale**: Kubernetes and several machines.
 6. **More profiles**: research and writing. The state machine supports them from stage 1.

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -33,7 +34,7 @@ type Adapter struct {
 	Owner   string  // marks the containers it starts
 	Dir     string  // for transcripts and jobs' files
 	Effort  string  // low to max; Claude Code's own default if empty
-	Keep    float64 // how much of each usage limit to leave for Tyler, from 0 to 1
+	Keep    float64 // how much of each usage limit to leave for the user, from 0 to 1
 
 	mu     sync.Mutex
 	limits map[string]limit
@@ -41,9 +42,9 @@ type Adapter struct {
 }
 
 type limit struct {
-	used   float64
-	resets time.Time
-	hit    bool
+	Used   float64
+	Resets time.Time
+	Hit    bool
 }
 
 // transcripts are kept this long (starting value).
@@ -63,6 +64,13 @@ func (a *Adapter) Prepare(ctx context.Context) error {
 		if err := os.MkdirAll(filepath.Join(a.Dir, d), 0o700); err != nil {
 			return err
 		}
+	}
+	if b, err := os.ReadFile(a.limitsFile()); err == nil {
+		a.mu.Lock()
+		if json.Unmarshal(b, &a.limits) != nil {
+			a.limits = nil
+		}
+		a.mu.Unlock()
 	}
 	old, err := os.ReadDir(filepath.Join(a.Dir, "transcripts"))
 	if err != nil {
@@ -112,27 +120,27 @@ func environ() []string {
 	return env
 }
 
-// State stops new work before Tyler's plan runs out.
+// State stops new work before the user's plan runs out.
 func (a *Adapter) State() server.WorkerState {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	st := server.WorkerState{Usage: map[string]float64{}, Paused: a.broken}
 	names := map[string]string{"five_hour": "five-hour", "seven_day": "weekly"}
 	for k, l := range a.limits {
-		if !time.Now().Before(l.resets) {
+		if !time.Now().Before(l.Resets) {
 			delete(a.limits, k)
 			continue
 		}
-		st.Usage[k] = l.used
-		if a.broken != "" || (!l.hit && l.used < 1-a.Keep) || (st.Until != nil && st.Until.After(l.resets)) {
+		st.Usage[k] = l.Used
+		if a.broken != "" || (!l.Hit && l.Used < 1-a.Keep) || (st.Until != nil && st.Until.After(l.Resets)) {
 			continue
 		}
 		name := names[k]
 		if name == "" {
 			name = strings.ReplaceAll(k, "_", " ")
 		}
-		until := l.resets
-		st.Until, st.Paused = &until, fmt.Sprintf("%.0f%% of the %s limit is used, and %.0f%% is kept for you", l.used*100, name, a.Keep*100)
+		until := l.Resets
+		st.Until, st.Paused = &until, fmt.Sprintf("%.0f%% of the %s limit is used, and %.0f%% is kept for you", l.Used*100, name, a.Keep*100)
 	}
 	return st
 }
@@ -146,6 +154,8 @@ type event struct {
 		Name   string `json:"name"`
 		Status string `json:"status"`
 	} `json:"mcp_servers"`
+
+	Message json.RawMessage `json:"message"`
 
 	Limits *struct {
 		Status  string `json:"status"`
@@ -170,19 +180,32 @@ type event struct {
 	} `json:"usage"`
 }
 
+// limitsFile keeps what is known about the limits, so that a worker that has just
+// started does not use up what must be left for the user.
+func (a *Adapter) limitsFile() string { return filepath.Join(a.Dir, "limits.json") }
+
 func (a *Adapter) noteLimits(e event) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.limits == nil {
 		a.limits = map[string]limit{}
 	}
+	defer func() {
+		b, err := json.Marshal(a.limits)
+		if err == nil {
+			err = os.WriteFile(a.limitsFile(), b, 0o600)
+		}
+		if err != nil {
+			slog.Warn("cannot keep the usage limits", "error", err)
+		}
+	}()
 	for k, w := range e.Limits.Windows {
 		a.limits[k] = limit{w.Used, time.Unix(w.Resets, 0), w.Status == "rejected"}
 	}
 	if e.Limits.Status == "rejected" && e.Limits.Type != "" {
 		l := a.limits[e.Limits.Type]
-		l.hit, l.resets = true, time.Unix(e.Limits.Resets, 0)
-		l.used = max(l.used, 1)
+		l.Hit, l.Resets = true, time.Unix(e.Limits.Resets, 0)
+		l.Used = max(l.Used, 1)
 		a.limits[e.Limits.Type] = l
 	}
 }
@@ -222,12 +245,19 @@ func (a *Adapter) Run(ctx context.Context, job server.Job, env worker.Env) (used
 	}
 	defer listener.Close()
 
+	note := env.Note
+	if note == nil {
+		note = func(string, string) {}
+	}
 	run, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 	finished := make(chan struct{})
 	finish := sync.OnceFunc(func() { close(finished) })
 	call := func(ctx context.Context, tool string, args json.RawMessage) (string, bool) {
 		text, bad := desk.Call(ctx, tool, args)
+		if bad {
+			note("failed", "")
+		}
 		if desk.Done() {
 			finish()
 		}
@@ -294,6 +324,19 @@ func (a *Adapter) Run(ctx context.Context, job server.Job, env worker.Env) (used
 					a.broken = why
 					a.mu.Unlock()
 					stop(errors.New(why))
+				}
+			case e.Type == "assistant":
+				var said struct {
+					Content []struct {
+						Type string `json:"type"`
+						Text string `json:"text"`
+					} `json:"content"`
+				}
+				json.Unmarshal(e.Message, &said)
+				for _, c := range said.Content {
+					if text := strings.TrimSpace(c.Text); c.Type == "text" && text != "" {
+						note("said", text)
+					}
 				}
 			case e.Limits != nil:
 				a.noteLimits(e)

@@ -114,15 +114,15 @@ func lastID(c server.Conversation) int64 {
 	return c.Messages[len(c.Messages)-1].ID
 }
 
-// printNew prints what was said since heard. mine includes Tyler's own words, which
+// printNew prints what was said since heard. mine includes the user's own words, which
 // are worth showing only if they come from an earlier visit.
 func printNew(out io.Writer, c server.Conversation, heard int64, mine bool) {
 	for _, x := range c.Messages {
-		if x.ID <= heard || (!mine && x.Author == "tyler") {
+		if x.ID <= heard || (!mine && x.Author == "user") {
 			continue
 		}
 		who := x.Author
-		if who == "tyler" {
+		if who == "user" {
 			who = "you"
 		}
 		for i, line := range strings.Split(x.Body, "\n") {
@@ -140,7 +140,7 @@ func printDraft(out io.Writer, c server.Conversation) {
 		fmt.Fprintln(out, "There is no spec yet.")
 		return
 	}
-	fmt.Fprintf(out, "%s  (version %d, by %s)\n", clean(d.Spec.Title), d.Version, map[string]string{"tyler": "you", "planner": "the planner"}[d.Author])
+	fmt.Fprintf(out, "%s  (version %d, by %s)\n", clean(d.Spec.Title), d.Version, map[string]string{"user": "you", "planner": "the planner"}[d.Author])
 	for _, r := range d.Spec.Requirements {
 		judged := ""
 		if r.Judged {
@@ -169,7 +169,7 @@ func printDraft(out io.Writer, c server.Conversation) {
 	}
 }
 
-// waitForTurn waits until Balto has nothing more to do before Tyler acts. tell is
+// waitForTurn waits until Balto has nothing more to do before the user acts. tell is
 // told who is being waited for, and what they are doing, each time that changes.
 func waitForTurn(ctx context.Context, project string, tell func(what string)) (server.Conversation, error) {
 	last := ""
@@ -202,7 +202,7 @@ func waitForTurn(ctx context.Context, project string, tell func(what string)) (s
 	}
 }
 
-// sign signs off on the version that Tyler is shown here, and no later one.
+// sign signs off on the version that the user is shown here, and no later one.
 func sign(ctx context.Context, project string, version int, in io.Reader, out io.Writer) error {
 	if version == 0 {
 		c, err := show(ctx, project)

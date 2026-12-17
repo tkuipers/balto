@@ -26,7 +26,8 @@ type Call func(tool string, args any) (server.Answer, error)
 type Env struct {
 	Call  Call
 	Files func(ctx context.Context, w io.Writer) error // the job's code, as a tar archive
-	Doing func(what string)                            // tells Tyler what the agent is busy with
+	Doing func(what string)                            // tells the user what the agent is busy with
+	Note  func(kind, text string)                      // "said" for what the agent says, "failed" if what it did last has failed; may be nil
 }
 
 // Adapter runs one kind of agent.
@@ -209,27 +210,19 @@ func (w *Worker) claim(ctx context.Context, jobs *sync.WaitGroup, die context.Ca
 func (w *Worker) do(ctx, life context.Context, j server.Job) error {
 	run, cancel := context.WithTimeout(ctx, time.Duration(j.LimitSeconds)*time.Second)
 	defer cancel()
-	var telling sync.Mutex
+	tell, told := w.teller(j)
 	used, err := w.Adapter.Run(run, j, Env{
 		Call: func(tool string, args any) (server.Answer, error) { return w.call(run, j, tool, args) },
 		Files: func(ctx context.Context, out io.Writer) error {
 			return w.Client.Stream(ctx, "/worker/files", server.DoingRequest{Session: w.session, Token: j.Token}, out)
 		},
-		Doing: func(what string) {
-			if !telling.TryLock() {
-				return // the last one is still on its way, and this is only for show
-			}
-			go func() {
-				defer telling.Unlock()
-				c, cancel := context.WithTimeout(run, 5*time.Second)
-				defer cancel()
-				w.Client.Call(c, "/worker/doing", server.DoingRequest{Session: w.session, Token: j.Token, Text: what}, &server.Empty{})
-			}()
-		},
+		Doing: func(what string) { tell("", what) },
+		Note:  tell,
 	})
 	if errors.Is(err, ErrCrash) {
 		return err
 	}
+	told()
 	if err != nil && ctx.Err() == nil && run.Err() == nil && !errors.Is(err, ErrOutage) {
 		slog.Warn("an agent ended with an error", "duty", j.Duty, "piece", j.Piece, "error", err)
 	}
@@ -270,5 +263,54 @@ func (w *Worker) keepTrying(ctx context.Context, path string, in, out any) error
 			return context.Cause(ctx)
 		case <-time.After(wait):
 		}
+	}
+}
+
+// teller returns a function that passes on what an agent does, in order and without
+// making it wait, and one that ends this after giving the last of it a moment to
+// arrive. It is only for show, so whatever cannot be sent is dropped.
+func (w *Worker) teller(j server.Job) (tell func(kind, text string), done func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	queue := make(chan server.DoingRequest, 100)
+	last := make(chan struct{})
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		send := func(q server.DoingRequest) {
+			c, stop := context.WithTimeout(ctx, 5*time.Second)
+			defer stop()
+			w.Client.Call(c, "/worker/doing", q, &server.Empty{})
+		}
+		for {
+			select {
+			case q := <-queue:
+				send(q)
+			case <-ctx.Done():
+				return
+			case <-last:
+				for {
+					select {
+					case q := <-queue:
+						send(q)
+					default:
+						return
+					}
+				}
+			}
+		}
+	}()
+	tell = func(kind, text string) {
+		select {
+		case queue <- server.DoingRequest{Session: w.session, Token: j.Token, Kind: kind, Text: text}:
+		default:
+		}
+	}
+	return tell, func() {
+		close(last)
+		select {
+		case <-ended:
+		case <-time.After(2 * time.Second):
+		}
+		cancel()
 	}
 }

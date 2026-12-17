@@ -28,4 +28,4 @@ alter table attempts
   add column output_tokens bigint not null default 0,
   add column turns int not null default 0;
 
-alter table runs add column max_attempts int; -- stop and ask Tyler after this many agent runs
+alter table runs add column max_attempts int; -- stop and ask the user after this many agent runs

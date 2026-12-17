@@ -4,9 +4,9 @@ An autonomous agent swarm harness. It takes a goal of any size, splits it into p
 
 Named after the sled dog of the 1925 serum run.
 
-Status: stage 2a, tasks 1 to 4. You can talk a change to a Go repository through with a real planner, and sign it off. Nothing can build it yet. Toy projects still go the whole way with fake agents. The design is in [docs/design.md](docs/design.md).
+Status: stage 2a. Real agents plan, build, test and audit one feature at a time in a Go repository, and land it on `main`. The design is in [docs/design.md](docs/design.md).
 
-## Talk to the planner about real code
+## Give it work
 
 Needs Go 1.26, Docker, and Claude Code, logged in to your subscription. Balto keeps its own Postgres in a container called `balto-postgres`, or uses the one in `BALTO_DATABASE_URL`.
 
@@ -19,11 +19,14 @@ export BALTO_WORKER_TOKEN=$(./balto worker add laptop)
 ./balto worker --config examples/claude-worker.json # leave this running
 
 # in a third
-./balto project create balto --repo ~/tk/balto
-./balto plan balto
+./balto
 ```
 
-The planner reads the newest commit on `main`, not uncommitted changes. `/spec` shows the spec, `/sign-off` hands it over, and `./balto changes balto` shows what the analyst made of it. `./balto usage` shows what it used of your plan. Balto stops taking work at 70%; `keep_for_me_percent` in the worker's file changes that.
+That opens the screen. Press `n`, name a project and its folder, and then type what you want, paste a spec, or give a file with `@path`. A planner settles what is unclear with you, and `ctrl+s` signs the spec off. The swarm does the rest, and says so at the top if it needs you. `?` shows the keys. Closing the screen stops nothing.
+
+The planner reads the newest commit on `main`, not uncommitted changes. Finished work lands straight on `main` of that folder. Every screen has a plain command too: `./balto help`.
+
+`./balto usage` shows what it used of your plan. Balto stops taking work at 70%; `keep_for_me_percent` in the worker's file changes that.
 
 Claude Code runs with all of its own tools off. Its transcripts are kept for 90 days in `~/.local/share/balto/claude/transcripts`.
 
@@ -41,7 +44,7 @@ export BALTO_WORKER_TOKEN=$(./balto worker add laptop)
 
 # in a third
 ./balto project create demo
-./balto plan demo
+./balto                                      # p, choose demo
 ```
 
 Here the planner is a script. It understands:
@@ -54,7 +57,7 @@ Here the planner is a script. It understands:
 | `title: Roman numerals` | Names it |
 | `that's all` | It calls in an auditor to read the spec cold. The word "some" or "etc" is enough to be sent back |
 
-Then `/sign-off`, and follow the work with `./balto status` and `./balto piece 2`. Run `./balto plan demo` again to add something or change it, and `./balto changes demo` to see what the analyst made of it. A finished requirement cannot be changed yet; that is stage 1c.
+Then sign it off, and watch. Plan something for the same project again to add to it or change it, and `./balto changes demo` to see what the analyst made of it. A finished requirement cannot be changed yet; that is stage 1c.
 
 `examples/scenario.json` makes the first build wrong and the second unreliable, so that you can see both get caught. A rule's `do` is one of `bad`, `unfair`, `flaky`, `mismatch`, `silent`, `hang`, `outage` or `crash`. To skip the conversation, use `./balto plan demo --from examples/spec.json`.
 
@@ -70,7 +73,7 @@ BALTO_RANDOM_SEED=123 go test -run TestRandomRuns ./internal/server   # repeat o
 
 | Path | What |
 |---|---|
-| `cmd/balto`, `internal/` | The code. `internal/machine` decides what happens to a piece, `internal/engine` is the only thing that stores it |
+| `cmd/balto`, `internal/` | The code. `internal/machine` decides what happens to a piece, `internal/engine` is the only thing that stores it, `internal/tui` is the screen |
 | `examples/` | Files for trying it out |
 | `docs/design.md` | The design, to read and approve. Git keeps its history; there are no draft copies |
 | `docs/build-reference.md` | Detail for building it: tools, screens, landing rules, deployment, test cases. `design.md` wins if they disagree |

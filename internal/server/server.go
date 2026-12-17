@@ -267,7 +267,7 @@ func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, er
 				when 'check_description' then (select attempt_id from descriptions where id = p.description_id) end
 			where j.status = 'ready' and j.ready_at <= $1
 				and exists (select from worker_can c where c.worker_id = $2 and c.kind = w.kind and c.duty in ('', j.duty))
-			order by p.kind = 'plan' desc, -- Tyler is waiting
+			order by p.kind = 'plan' desc, -- the user is waiting
 				j.duty in ('plan_review', 'check_tests', 'ruling', 'audit', 'judge', 'check_description') desc, j.ready_at, j.id
 			limit 100`, now, worker)
 		if err != nil {
@@ -283,11 +283,11 @@ func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, er
 			}
 			need := m.Need{Duty: c.Duty, ImplFailed: c.ImplFailed, Worked: c.Worked, Avoid: c.Avoid, Builder: c.Builder,
 				Maker: m.Model{Name: c.MakerModel, Family: c.MakerFamily}}
-			model, level, ok := m.Choose(need, offers[worker])
+			model, level, ok := m.Choose(need, offers[worker].models)
 			if !ok {
 				break
 			}
-			if level > 1 && now.Sub(c.ReadyAt) < s.cfg.Defer && betterElsewhere(need, level, worker, offers) {
+			if level > 1 && now.Sub(c.ReadyAt) < s.cfg.Defer && betterElsewhere(need, level, worker, c.Kind, offers) {
 				continue
 			}
 			job, err := s.assign(ctx, tx, c, worker, model, level, now)
@@ -304,27 +304,37 @@ func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, er
 	return got, err
 }
 
-// offers lists the models of this worker, and of every other live one with room.
-func (s *Server) offers(ctx context.Context, tx pgx.Tx, worker int64, now time.Time) (map[int64][]m.Model, error) {
-	rows, err := tx.Query(ctx, `select w.id, o.name, o.family, o.strength from workers w join worker_models o on o.worker_id = w.id
-		where w.id = $1 or (not w.revoked and w.session <> '' and w.free > 0 and w.last_seen > $2) order by w.id, o.position`,
+// offer is what a worker has, and what it can be given.
+type offer struct {
+	models []m.Model
+	can    []string // kinds and duties, such as "go/build"; "go/" means all duties
+}
+
+// offers lists what this worker offers, and every other one that would take work now.
+func (s *Server) offers(ctx context.Context, tx pgx.Tx, worker int64, now time.Time) (map[int64]offer, error) {
+	rows, err := tx.Query(ctx, `select w.id, (select array_agg(kind || '/' || duty) from worker_can where worker_id = w.id), o.name, o.family, o.strength from workers w join worker_models o on o.worker_id = w.id
+		where w.id = $1 or (not w.revoked and w.session <> '' and w.free > 0 and w.paused = '' and w.last_seen > $2) order by w.id, o.position`,
 		worker, now.Add(-s.cfg.Silence))
 	if err != nil {
 		return nil, err
 	}
-	all := map[int64][]m.Model{}
+	all := map[int64]offer{}
 	var id int64
+	var can []string
 	var x m.Model
-	_, err = pgx.ForEachRow(rows, []any{&id, &x.Name, &x.Family, &x.Strength}, func() error {
-		all[id] = append(all[id], x)
+	_, err = pgx.ForEachRow(rows, []any{&id, &can, &x.Name, &x.Family, &x.Strength}, func() error {
+		all[id] = offer{append(all[id].models, x), slices.Clone(can)}
 		return nil
 	})
 	return all, err
 }
 
-func betterElsewhere(n m.Need, level int, worker int64, offers map[int64][]m.Model) bool {
-	for id, models := range offers {
-		if _, l, ok := m.Choose(n, models); id != worker && ok && l < level {
+func betterElsewhere(n m.Need, level int, worker int64, kind string, offers map[int64]offer) bool {
+	for id, o := range offers {
+		if id == worker || !slices.Contains(o.can, kind+"/") && !slices.Contains(o.can, kind+"/"+string(n.Duty)) {
+			continue
+		}
+		if _, l, ok := m.Choose(n, o.models); ok && l < level {
 			return true
 		}
 	}
@@ -548,17 +558,33 @@ func (s *Server) Report(ctx context.Context, session string, st WorkerState) err
 	})
 }
 
-// Doing records what an agent is busy with, for Tyler to see.
-func (s *Server) Doing(ctx context.Context, session, token, text string) error {
-	if r := []rune(text); len(r) > 200 {
-		text = string(r[:200])
+// Doing records what an agent is busy with, or with kind "said" something it said.
+// With kind "failed", the last thing that it did has failed.
+func (s *Server) Doing(ctx context.Context, session, token, kind, text string) error {
+	limit := 200
+	if kind == "said" {
+		limit = 2000
+	}
+	if r := []rune(text); len(r) > limit {
+		text = string(r[:limit]) + "..."
 	}
 	return s.db.Tx(ctx, "doing", func(tx pgx.Tx) error {
 		a, err := s.authorize(ctx, tx, session, token)
-		if err != nil {
+		if err != nil || a.Outcome != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, "update attempts set doing = $2 where id = $1 and ended_at is null", a.ID, text)
+		switch kind {
+		case "":
+			if _, err = tx.Exec(ctx, "update attempts set doing = $2 where id = $1 and ended_at is null", a.ID, text); err == nil {
+				_, err = tx.Exec(ctx, "insert into steps (attempt_id, at, kind, text) values ($1, $2, 'did', $3)", a.ID, s.now(), text)
+			}
+		case "said":
+			_, err = tx.Exec(ctx, "insert into steps (attempt_id, at, kind, text) values ($1, $2, 'said', $3)", a.ID, s.now(), text)
+		case "failed":
+			_, err = tx.Exec(ctx, "update steps set failed = true where id = (select max(id) from steps where attempt_id = $1 and kind = 'did')", a.ID)
+		default:
+			err = refuse("bad_request", "unknown kind %q", kind)
+		}
 		return err
 	})
 }

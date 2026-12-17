@@ -1,4 +1,4 @@
--- Stage 1b, tasks 1 to 3: checking tests, rulings, and planning with Tyler.
+-- Stage 1b, tasks 1 to 3: checking tests, rulings, and planning with the user.
 
 alter table runs drop constraint runs_status_check;
 alter table runs add check (status in ('planning', 'active', 'paused', 'finished', 'cancelled'));
@@ -39,7 +39,7 @@ alter table attempts add column seen bigint not null default 0; -- the last mess
 
 alter table specs
   add column assumptions text[] not null default '{}',
-  add column author text not null default 'tyler' check (author in ('tyler', 'planner', 'server')),
+  add column author text not null default 'user' check (author in ('user', 'planner', 'server')),
   add column created_at timestamptz,
   add column signed_at timestamptz,
   add column from_spec bigint references specs;
@@ -61,7 +61,7 @@ create table conversations (
   piece_id bigint primary key references pieces,
   project_id bigint not null references projects,
   target_run bigint references runs, -- the run in progress that this will change, if any
-  accepted_clashes text[] not null default '{}', -- what Tyler was already told, and signed off on anyway
+  accepted_clashes text[] not null default '{}', -- what the user was already told, and signed off on anyway
   created_at timestamptz not null,
   closed boolean not null default false
 );
@@ -70,7 +70,7 @@ create unique index one_open_conversation on conversations (project_id) where no
 create table messages (
   id bigint generated always as identity primary key,
   piece_id bigint not null references pieces,
-  author text not null check (author in ('tyler', 'planner', 'auditor', 'analyst', 'balto')),
+  author text not null check (author in ('user', 'planner', 'auditor', 'analyst', 'balto')),
   body text not null,
   at timestamptz not null
 );

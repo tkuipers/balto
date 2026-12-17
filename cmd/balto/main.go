@@ -18,12 +18,16 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/charmbracelet/x/term"
+
 	"balto/internal/claude"
 	"balto/internal/client"
 	"balto/internal/server"
+	"balto/internal/tui"
 )
 
 const usage = `Usage:
+  balto                                     open the screen: watch the swarm, and give it work
   balto serve [--listen 127.0.0.1:7117]     run the server
   balto worker add NAME                     register a worker and print its token
   balto worker revoke NAME                  cancel a worker's token
@@ -72,7 +76,10 @@ func main() {
 
 func run(ctx context.Context, args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errUsage
+		if !term.IsTerminal(os.Stdin.Fd()) || !term.IsTerminal(os.Stdout.Fd()) {
+			return errUsage
+		}
+		return tui.Run(ctx, client.Socket(socketPath()))
 	}
 	cmd, args := args[0], args[1:]
 	switch cmd {
@@ -105,7 +112,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return project(ctx, args)
 	case "usage":
 		return usageCommand(ctx, args, out)
-	case "agent-tools": // started by an agent, not by Tyler
+	case "agent-tools": // started by an agent, not by the user
 		if len(args) != 1 {
 			return errUsage
 		}

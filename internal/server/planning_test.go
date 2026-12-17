@@ -25,7 +25,7 @@ func (r *rig) conv() server.Conversation {
 	return c
 }
 
-// turn lets every agent work until it is Tyler's turn, or the conversation is over.
+// turn lets every agent work until it is the user's turn, or the conversation is over.
 func (r *rig) turn(session string, how map[m.Duty]string) server.Conversation {
 	r.Helper()
 	for range 30 {
@@ -44,7 +44,7 @@ func (r *rig) turn(session string, how map[m.Duty]string) server.Conversation {
 		}
 		r.clock = r.clock.Add(time.Minute)
 	}
-	r.Fatal("it never became Tyler's turn")
+	r.Fatal("it never became the user's turn")
 	return server.Conversation{}
 }
 
@@ -116,7 +116,7 @@ func TestNewProject(t *testing.T) {
 	}
 }
 
-// The planner advises. It cannot sign off, start a build, or talk over Tyler.
+// The planner advises. It cannot sign off, start a build, or talk over the user.
 func TestPlannerOnlyAdvises(t *testing.T) {
 	r := newRig(t)
 	w := r.connect("w", cheapA, strongB)
@@ -138,7 +138,7 @@ func TestPlannerOnlyAdvises(t *testing.T) {
 	}
 	r.refused(update(0), "stale_spec")
 
-	// Tyler edits the spec and says more while the planner is still answering.
+	// The user edits the spec and says more while the planner is still answering.
 	if v, err := r.EditSpec(ctx, "p", server.Spec{Title: "Mine", Requirements: one.Requirements}); err != nil || v != 2 {
 		t.Fatal(v, err)
 	}
@@ -149,7 +149,7 @@ func TestPlannerOnlyAdvises(t *testing.T) {
 	}
 	c := r.conv()
 	if c.State != m.Talking || c.Waiting != "planner" {
-		t.Fatalf("the planner missed what Tyler said: %s, waiting for %s", c.State, c.Waiting)
+		t.Fatalf("the planner missed what the user said: %s, waiting for %s", c.State, c.Waiting)
 	}
 	c = r.turn(w, nil)
 	if c.Draft.Spec.Title != "Mine" || len(c.Draft.Spec.Requirements) != 2 {
@@ -179,7 +179,7 @@ func TestSignOffNamesTheVersionRead(t *testing.T) {
 	if c.State != m.Talking || c.Draft.Signed || len(c.Draft.Findings) != 1 || !strings.Contains(r.last(c), "not clear") {
 		t.Fatalf("%s %+v %q", c.State, c.Draft, r.last(c))
 	}
-	// Tyler may overrule the auditor.
+	// The user may overrule the auditor.
 	r.ok(r.SignOff(ctx, "p", 2))
 	if c := r.conv(); c.State != m.HandedOff || !c.Draft.Signed {
 		t.Fatalf("%s %+v", c.State, c.Draft)
@@ -331,7 +331,7 @@ func TestAddToFinishedProject(t *testing.T) {
 	}
 }
 
-func TestFinishedWorkComesBackToTyler(t *testing.T) {
+func TestFinishedWorkComesBackToUser(t *testing.T) {
 	r, w, piece := finished(t)
 	r.open(server.OpenRequest{})
 	r.tell(w, "large: 50=l; that's all")
@@ -349,7 +349,7 @@ func TestFinishedWorkComesBackToTyler(t *testing.T) {
 	}
 }
 
-// Tyler hears of a clash once, and may go ahead anyway.
+// The user hears of a clash once, and may go ahead anyway.
 func TestClash(t *testing.T) {
 	r, w, piece := finished(t)
 	r.open(server.OpenRequest{})

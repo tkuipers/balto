@@ -302,6 +302,9 @@ type PieceDetail struct {
 	Facts       *engine.Facts   `json:"facts,omitempty"`
 	Commit      string          `json:"commit,omitempty"` // where it landed
 	History     []Transition    `json:"history"`
+	Project     string          `json:"project"`
+	Proof       []Proof         `json:"proof"`
+	Working     []Working       `json:"working"`
 }
 
 func (s *Server) Piece(ctx context.Context, id int64) (d PieceDetail, err error) {
@@ -317,6 +320,15 @@ func (s *Server) Piece(ctx context.Context, id int64) (d PieceDetail, err error)
 			if d.Spec, err = s.spec(ctx, tx, p.SpecID); err != nil {
 				return err
 			}
+		}
+		if err := tx.QueryRow(ctx, "select name from projects where id = $1", p.ProjectID).Scan(&d.Project); err != nil {
+			return err
+		}
+		if d.Proof, err = proofs(ctx, tx, p, d.Spec); err != nil {
+			return err
+		}
+		if d.Working, err = working(ctx, tx, "p.id = $1", id); err != nil {
+			return err
 		}
 		if d.State == m.Accepted {
 			d.Description = &Description{}

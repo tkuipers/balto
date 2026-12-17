@@ -24,7 +24,7 @@ type remote struct{ url, trunk, head string }
 
 func (s *Store) path(project int64) string { return filepath.Join(s.Dir, fmt.Sprint(project)+".git") }
 
-// git runs one command. Tyler's own Git settings and hooks play no part, and no
+// git runs one command. The user's own Git settings and hooks play no part, and no
 // remote can make it run a program.
 func git(ctx context.Context, dir string, out io.Writer, args ...string) error {
 	return run(ctx, dir, nil, nil, out, args...)
@@ -212,7 +212,7 @@ func (s *Store) On(ctx context.Context, project int64, commit string) bool {
 	return head != "" && git(ctx, s.path(project), io.Discard, "merge-base", "--is-ancestor", commit, head) == nil
 }
 
-// Welcome lets pushes update the files of a repository that Tyler works in, as
+// Welcome lets pushes update the files of a repository that the user works in, as
 // long as it has no uncommitted changes. Without this, Git refuses them.
 func Welcome(ctx context.Context, url string) error {
 	if strings.Contains(url, "://") || strings.Contains(url, "@") {

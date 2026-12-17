@@ -202,7 +202,7 @@ func (s *sim) step() {
 	case x < 97:
 		s.restart()
 	case x < 98:
-		s.tyler()
+		s.user()
 	default:
 		action := "resume"
 		if !s.paused && r.IntN(4) > 0 {
@@ -217,8 +217,8 @@ func (s *sim) step() {
 	}
 }
 
-// tyler talks to the planner about the run in progress, and signs off when asked to.
-func (s *sim) tyler() {
+// user talks to the planner about the run in progress, and signs off when asked to.
+func (s *sim) user() {
 	_, err := s.OpenConversation(ctx, server.OpenRequest{Project: s.name, Run: s.run})
 	if c := code(err); c == "not_found" { // the run is over
 		return

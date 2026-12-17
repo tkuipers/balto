@@ -53,7 +53,7 @@ func (s *Server) Usage(ctx context.Context) (u Usage, err error) {
 	return
 }
 
-// defaultAttempts is how many agent runs real work may take before Tyler is asked (starting value).
+// defaultAttempts is how many agent runs real work may take before the user is asked (starting value).
 const defaultAttempts = 60
 
 // Allow lets a run that reached its limit go on.

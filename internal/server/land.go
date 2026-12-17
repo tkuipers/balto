@@ -177,7 +177,7 @@ func (s *Server) record(ctx context.Context, w *work, f findings, commit string)
 	return
 }
 
-// notLanded puts a landing off: at once if the trunk moved, and for a while if Tyler has to do something.
+// notLanded puts a landing off: at once if the trunk moved, and for a while if the user has to do something.
 func (s *Server) notLanded(ctx context.Context, w *work, how, detail string) error {
 	return s.mine(ctx, w, "not landed", func(tx pgx.Tx, p *engine.Piece) error {
 		if _, err := tx.Exec(ctx, "update landings set status = $2, detail = $3 where piece_id = $1 and status = 'pending'", p.ID, how, detail); err != nil {

@@ -520,6 +520,32 @@ func TestOutageTriesAnotherModel(t *testing.T) {
 	}
 }
 
+// A worker that would not take the job is nothing to wait for.
+func TestDoesNotWaitInVain(t *testing.T) {
+	for _, why := range []string{"paused", "other work"} {
+		r := newRig(t)
+		a := r.connect("a", strongA)
+		r.start(spec)
+		r.do(a, r.claim(a)[m.Design], "")
+		token, err := r.AddWorker(ctx, "b")
+		r.ok(err)
+		can := server.Can{Kind: "toy"}
+		if why == "other work" {
+			can.Kind = "go"
+		}
+		b, err := r.Connect(ctx, token, server.Protocol, []m.Model{strongB}, can)
+		r.ok(err)
+		_, err = r.Heartbeat(ctx, b, nil, 1)
+		r.ok(err)
+		if why == "paused" {
+			r.ok(r.Report(ctx, b, server.WorkerState{Paused: "the limit is used"}))
+		}
+		if jobs := r.claim(a); len(jobs) != 1 {
+			t.Errorf("%s: waited for a worker that cannot do it", why)
+		}
+	}
+}
+
 func TestWaitsForABetterChecker(t *testing.T) {
 	r := newRig(t)
 	a := r.connect("a", strongA)

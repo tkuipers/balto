@@ -18,7 +18,7 @@ import (
 // Message is one thing said in a conversation.
 type Message struct {
 	ID     int64     `json:"id"`
-	Author string    `json:"author"` // tyler (agents see "user"), planner, auditor, analyst or balto
+	Author string    `json:"author"` // user, planner, auditor, analyst or balto
 	Body   string    `json:"body"`
 	At     time.Time `json:"at"`
 }
@@ -37,7 +37,7 @@ func (s *Server) say(ctx context.Context, tx pgx.Tx, piece int64, author, body s
 }
 
 // checkSpec refuses a spec that nothing could be built from. It sets no limit on
-// the length: what Tyler signs off may describe a whole project.
+// the length: what the user signs off may describe a whole project.
 func checkSpec(spec Spec) *Error {
 	if strings.TrimSpace(spec.Title) == "" || len(spec.Requirements) == 0 {
 		return refuse("bad_spec", "a spec needs a title and at least one requirement")
@@ -135,11 +135,6 @@ func (c *call) getConversation(ctx context.Context) (v PieceView, err error) {
 		if v.Messages, err = messages(ctx, c.tx, c.p.ID); err != nil || len(v.Messages) == 0 {
 			return
 		}
-		for i := range v.Messages {
-			if v.Messages[i].Author == "tyler" {
-				v.Messages[i].Author = "user" // no need to tell a model provider who it is
-			}
-		}
 		if err = c.tx.QueryRow(ctx, "select coalesce(max(seen), 0) from attempts where piece_id = $1 and duty = 'plan' and outcome = 'done'", c.p.ID).
 			Scan(&v.Answered); err != nil {
 			return
@@ -191,7 +186,7 @@ func latestVersion(ctx context.Context, tx pgx.Tx, piece int64) (v int, err erro
 	return
 }
 
-// reply ends a planner's job. It answers Tyler; only Tyler can end the conversation.
+// reply ends a planner's job. It answers the user; only the user can end the conversation.
 func (c *call) reply(ctx context.Context, args []byte, ready bool) (any, error) {
 	var in struct {
 		Text string `json:"text"`
@@ -466,7 +461,7 @@ func (c *call) submitChangeCheck(ctx context.Context, args []byte) (any, error) 
 			return nil, err
 		}
 		return none{}, engine.Apply(ctx, c.tx, c.p, engine.Change{Event: m.Event{Kind: m.ChangesApproved, Ask: true}, Attempt: c.a.ID,
-			Reason: "Tyler has to decide something first"}, c.s.now())
+			Reason: "the user has to decide something first"}, c.s.now())
 	}
 	if err := status("done"); err != nil {
 		return nil, err
@@ -477,7 +472,7 @@ func (c *call) submitChangeCheck(ctx context.Context, args []byte) (any, error) 
 	return none{}, c.s.proceed(ctx, c.tx, c.p)
 }
 
-// questions lists what must go back to Tyler: a clash that Tyler has not been told
+// questions lists what must go back to the user: a clash that the user has not been told
 // about yet, and any change to finished work, which Balto cannot make before stage 1c.
 func (c *call) questions(ctx context.Context, list int64) ([]string, error) {
 	l, err := changeList(ctx, c.tx, list)
@@ -655,7 +650,7 @@ func (s *Server) applyChanges(ctx context.Context, tx pgx.Tx, p *engine.Piece, s
 		if _, err := tx.Exec(ctx, "update tests set questioned = false where piece_id = $1", id); err != nil {
 			return adds, err
 		}
-		if err := engine.Apply(ctx, tx, g, engine.Change{Event: m.Event{Kind: m.SpecChanged}, Reason: "Tyler changed what is wanted"}, s.now()); err != nil {
+		if err := engine.Apply(ctx, tx, g, engine.Change{Event: m.Event{Kind: m.SpecChanged}, Reason: "the user changed what is wanted"}, s.now()); err != nil {
 			return adds, err
 		}
 		if err := s.say(ctx, tx, p.ID, "balto", fmt.Sprintf("Run %d now works to the new spec.", g.RunID)); err != nil {
@@ -665,7 +660,7 @@ func (s *Server) applyChanges(ctx context.Context, tx pgx.Tx, p *engine.Piece, s
 	return adds, nil
 }
 
-// What Tyler does in a conversation.
+// What the user does in a conversation.
 
 // Draft is a spec as it stands.
 type Draft struct {
@@ -737,7 +732,7 @@ func (s *Server) OpenConversation(ctx context.Context, q OpenRequest) (opened bo
 		if err != nil {
 			return err
 		}
-		id, _, err := s.saveSpec(ctx, tx, piece, *q.Spec, "tyler", nil)
+		id, _, err := s.saveSpec(ctx, tx, piece, *q.Spec, "user", nil)
 		if err != nil {
 			return err
 		}
@@ -746,13 +741,13 @@ func (s *Server) OpenConversation(ctx context.Context, q OpenRequest) (opened bo
 		if q.Yes {
 			kind = m.SignedOff
 		}
-		return s.byTyler(ctx, tx, p, m.Event{Kind: kind})
+		return s.byUser(ctx, tx, p, m.Event{Kind: kind})
 	})
 	return
 }
 
-// byTyler applies something Tyler did, or says why it cannot be done now.
-func (s *Server) byTyler(ctx context.Context, tx pgx.Tx, p *engine.Piece, e m.Event) error {
+// byUser applies something the user did, or says why it cannot be done now.
+func (s *Server) byUser(ctx context.Context, tx pgx.Tx, p *engine.Piece, e m.Event) error {
 	if p.Snap.State == m.Analysing {
 		return refuse("signed_off", "you have signed this off, and the analyst is working on it; wait for that, or abandon it")
 	}
@@ -824,28 +819,28 @@ func (s *Server) Say(ctx context.Context, project, text string) error {
 		return refuse("bad_request", "there is nothing to say")
 	}
 	return s.talk(ctx, "say", project, func(tx pgx.Tx, p *engine.Piece) error {
-		if err := s.say(ctx, tx, p.ID, "tyler", text); err != nil {
+		if err := s.say(ctx, tx, p.ID, "user", text); err != nil {
 			return err
 		}
-		return s.byTyler(ctx, tx, p, m.Event{Kind: m.Spoke})
+		return s.byUser(ctx, tx, p, m.Event{Kind: m.Spoke})
 	})
 }
 
-// EditSpec saves Tyler's own version of the spec.
+// EditSpec saves the user's own version of the spec.
 func (s *Server) EditSpec(ctx context.Context, project string, spec Spec) (version int, err error) {
 	if e := checkSpec(spec); e != nil {
 		return 0, e
 	}
 	err = s.talk(ctx, "edit spec", project, func(tx pgx.Tx, p *engine.Piece) error {
-		if _, version, err = s.saveSpec(ctx, tx, p.ID, spec, "tyler", nil); err != nil {
+		if _, version, err = s.saveSpec(ctx, tx, p.ID, spec, "user", nil); err != nil {
 			return err
 		}
-		return s.byTyler(ctx, tx, p, m.Event{Kind: m.SpecEdited})
+		return s.byUser(ctx, tx, p, m.Event{Kind: m.SpecEdited})
 	})
 	return
 }
 
-// SignOff accepts exactly the version that Tyler read. If no auditor has read
+// SignOff accepts exactly the version that the user read. If no auditor has read
 // that version cold, one does so first, and the sign-off counts only if nothing
 // is unclear. Signing off the same version again overrules the auditor.
 func (s *Server) SignOff(ctx context.Context, project string, version int) error {
@@ -865,7 +860,7 @@ func (s *Server) SignOff(ctx context.Context, project string, version int) error
 			return err
 		}
 		p.PinnedSpec = &p.SpecID
-		if err := s.byTyler(ctx, tx, p, m.Event{Kind: m.SignedOff, Read: read}); err != nil {
+		if err := s.byUser(ctx, tx, p, m.Event{Kind: m.SignedOff, Read: read}); err != nil {
 			return err
 		}
 		return s.proceed(ctx, tx, p)
@@ -875,7 +870,7 @@ func (s *Server) SignOff(ctx context.Context, project string, version int) error
 // Abandon ends a conversation without building anything.
 func (s *Server) Abandon(ctx context.Context, project string) error {
 	return s.talk(ctx, "abandon", project, func(tx pgx.Tx, p *engine.Piece) error {
-		if err := engine.Apply(ctx, tx, p, engine.Change{Event: m.Event{Kind: m.RunCancelled}, Reason: "Tyler abandoned it"}, s.now()); err != nil {
+		if err := engine.Apply(ctx, tx, p, engine.Change{Event: m.Event{Kind: m.RunCancelled}, Reason: "the user abandoned it"}, s.now()); err != nil {
 			return err
 		}
 		_, err := tx.Exec(ctx, "update runs set status = 'cancelled' where id = $1 and status = 'planning'", p.RunID)
@@ -914,7 +909,7 @@ func (s *Server) Conversation(ctx context.Context, project string) (c Conversati
 		if c.Waiting != "you" && c.Waiting != "nobody" {
 			err := tx.QueryRow(ctx, "select doing from attempts where piece_id = $1 and ended_at is null order by id desc limit 1", c.Piece).Scan(&c.Doing)
 			if errors.Is(err, pgx.ErrNoRows) {
-				c.Blocked, err = s.blocked(ctx, tx, c.Piece)
+				c.Blocked, _, err = s.blocked(ctx, tx, c.Piece)
 			}
 			if err != nil {
 				return err
@@ -955,7 +950,7 @@ func (s *Server) Conversation(ctx context.Context, project string) (c Conversati
 }
 
 // blocked says why nobody has started on a piece's waiting jobs, or "".
-func (s *Server) blocked(ctx context.Context, tx pgx.Tx, piece int64) (why string, err error) {
+func (s *Server) blocked(ctx context.Context, tx pgx.Tx, piece int64) (why string, soon bool, err error) {
 	now := s.now()
 	var duty, kind, outage string
 	var ready time.Time
@@ -963,27 +958,27 @@ func (s *Server) blocked(ctx context.Context, tx pgx.Tx, piece int64) (why strin
 		from jobs j join pieces p on p.id = j.piece_id join runs r on r.id = p.run_id join projects w on w.id = r.project_id
 		where j.piece_id = $1 and j.status = 'ready' order by j.id limit 1`, piece).Scan(&duty, &kind, &ready, &outage)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
+		return "", false, nil
 	} else if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if outage != "" {
-		return "an agent could not run: " + outage, nil
+		return "an agent could not run: " + outage, false, nil
 	}
 	if now.Sub(ready) < 5*time.Second {
-		return "", nil
+		return "", false, nil
 	}
 	rows, err := tx.Query(ctx, `select paused, paused_until from workers v where not revoked and last_seen > $1
 		and exists (select from worker_can c where c.worker_id = v.id and c.kind = $2 and c.duty in ('', $3)) order by paused`, now.Add(-s.cfg.Silence), kind, duty)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	n, why := 0, ""
+	n := 0
 	var paused string
 	var until *time.Time
 	_, err = pgx.ForEachRow(rows, []any{&paused, &until}, func() error {
 		if n++; n == 1 && paused != "" {
-			if why = paused; until != nil {
+			if why, soon = paused, until != nil; soon {
 				why += "; it goes on at " + until.Local().Format("15:04 on 2 January")
 			}
 		}
@@ -992,16 +987,18 @@ func (s *Server) blocked(ctx context.Context, tx pgx.Tx, piece int64) (why strin
 	if n == 0 {
 		why = fmt.Sprintf("no connected worker can do this (%s, for %s work)", strings.ReplaceAll(duty, "_", " "), kind)
 	}
-	return why, err
+	return why, soon, err
 }
 
-// Need is something that cannot go on without Tyler.
+// Need is something that cannot go on without the user.
 type Need struct {
 	Project string    `json:"project"`
 	Piece   int64     `json:"piece,omitempty"`
 	What    string    `json:"what"`
 	Do      string    `json:"do"`
 	Since   time.Time `json:"since"`
+	Kind    string    `json:"kind"` // reply, signoff, stuck, landing, limit or blocked; or wait, if it goes on by itself
+	Run     int64     `json:"run,omitempty"`
 }
 
 func (s *Server) Needs(ctx context.Context) (needs []Need, err error) {
@@ -1010,7 +1007,7 @@ func (s *Server) Needs(ctx context.Context) (needs []Need, err error) {
 				case p.state when 'ready' then 'the spec is ready for your sign-off' when 'talking' then 'the planner is waiting for your reply'
 					else 'stuck: ' || t.reason end,
 				case when p.state = 'stuck' then 'balto piece ' || p.id || ', then balto piece retry ' || p.id else 'balto plan ' || j.name end,
-				t.at
+				t.at, case p.state when 'ready' then 'signoff' when 'talking' then 'reply' else 'stuck' end, r.id
 			from pieces p join runs r on r.id = p.run_id join projects j on j.id = r.project_id
 			join transitions t on t.id = (select max(id) from transitions where piece_id = p.id)
 			where p.state in ('ready', 'stuck') or (p.state = 'talking' and p.replied) order by t.at`)
@@ -1047,16 +1044,20 @@ func (s *Server) waiting(ctx context.Context, tx pgx.Tx, needs *[]Need) error {
 	}
 	said := map[string]bool{}
 	for _, w := range waiting {
-		why, err := s.blocked(ctx, tx, w.Piece)
+		why, soon, err := s.blocked(ctx, tx, w.Piece)
 		if err != nil {
 			return err
 		}
 		if why != "" && !said[why] {
 			said[why] = true
-			*needs = append(*needs, Need{Project: w.Project, Piece: w.Piece, What: why, Do: "balto status shows the workers", Since: w.Since})
+			kind := "blocked"
+			if soon {
+				kind = "wait"
+			}
+			*needs = append(*needs, Need{Project: w.Project, Piece: w.Piece, What: why, Do: "balto status shows the workers", Since: w.Since, Kind: kind})
 		}
 	}
-	rows, err = tx.Query(ctx, `select w.name, l.piece_id, 'finished work cannot land: ' || l.detail, 'commit or put away your changes in ' || w.repo || '; it tries again by itself', l.at
+	rows, err = tx.Query(ctx, `select w.name, l.piece_id, 'finished work cannot land: ' || l.detail, 'commit or put away your changes in ' || w.repo || '; it tries again by itself', l.at, 'landing', r.id
 		from landings l join pieces p on p.id = l.piece_id join runs r on r.id = p.run_id join projects w on w.id = r.project_id where l.status = 'blocked' order by l.id`)
 	if err != nil {
 		return err
@@ -1066,7 +1067,7 @@ func (s *Server) waiting(ctx context.Context, tx pgx.Tx, needs *[]Need) error {
 		return err
 	}
 	*needs = append(*needs, blocked...)
-	rows, err = tx.Query(ctx, `select w.name, 0::bigint, 'run ' || r.id || ' has used its ' || r.max_attempts || ' agent runs', 'balto run allow ' || r.id || ' 20', r.created_at
+	rows, err = tx.Query(ctx, `select w.name, 0::bigint, 'run ' || r.id || ' has used its ' || r.max_attempts || ' agent runs', 'balto run allow ' || r.id || ' 20', r.created_at, 'limit', r.id
 		from runs r join projects w on w.id = r.project_id where r.status = 'active'
 		and r.max_attempts <= (select count(*) from attempts a join pieces g on g.id = a.piece_id where g.run_id = r.id and g.kind = 'goal') order by r.id`)
 	if err != nil {

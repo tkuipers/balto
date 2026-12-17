@@ -57,7 +57,7 @@ func TestStore(t *testing.T) {
 			t.Errorf("%q: %v", path, got)
 		}
 	}
-	// Tyler may rewrite history; the clone follows.
+	// The user may rewrite history; the clone follows.
 	run("reset", "-q", "--hard", first)
 	if head, err := s.Refresh(ctx, 1, src, "main"); err != nil || head != first {
 		t.Fatal(head, err)

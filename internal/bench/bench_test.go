@@ -36,7 +36,7 @@ func TestMain(t *testing.M) {
 	os.Exit(t.Run())
 }
 
-// practice is a small repository, as Tyler would have it.
+// practice is a small repository, as the user would have it.
 type practice struct {
 	*testing.T
 	dir string
@@ -68,7 +68,7 @@ func (p *practice) git(args ...string) string {
 	p.Helper()
 	cmd := exec.Command("git", args...)
 	cmd.Dir = p.dir
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_AUTHOR_NAME=Tyler", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=Tyler", "GIT_COMMITTER_EMAIL=t@t")
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_AUTHOR_NAME=User", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=User", "GIT_COMMITTER_EMAIL=t@t")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		p.Fatalf("git %v: %s", args, out)
@@ -363,7 +363,7 @@ func TestAllTheWay(t *testing.T) {
 	if d.State != m.Accepted || len(d.Failed) != 0 {
 		t.Fatalf("%s %v %s", d.State, d.Failed, history(d))
 	}
-	// Tyler's own folder has the work and the example test, and nothing that was hidden.
+	// The user's own folder has the work and the example test, and nothing that was hidden.
 	if h.read("shout.go") != goodShout || !strings.Contains(h.read("shout_test.go"), "HELLO, ANN!") || h.read("shout_hidden_test.go") != "" || h.read("more_test.go") != "" {
 		t.Fatal(h.git("ls-files"))
 	}
@@ -375,10 +375,10 @@ func TestAllTheWay(t *testing.T) {
 	}
 }
 
-// Everybody makes mistakes, and Tyler keeps working in the same repository.
+// Everybody makes mistakes, and the user keeps working in the same repository.
 func TestGoingWrong(t *testing.T) {
 	var h *shop
-	moved := sync.OnceFunc(func() { // in the middle of it all, Tyler commits something
+	moved := sync.OnceFunc(func() { // in the middle of it all, the user commits something
 		h.practice.write("notes.txt", "mine\n")
 		h.commit("notes")
 	})
@@ -448,16 +448,16 @@ func TestGoingWrong(t *testing.T) {
 		t.Fatalf("%v %s", d.Failed, history(d))
 	}
 	if h.read("notes.txt") != "mine\n" || h.read("shout.go") != goodShout || h.git("log", "--format=%s") != "Shout a greeting\nnotes\nfirst" {
-		t.Fatalf("Tyler's commit did not survive: %s", h.git("log", "--format=%s"))
+		t.Fatalf("the user's commit did not survive: %s", h.git("log", "--format=%s"))
 	}
 }
 
-// Work that no longer fits goes back to the builder, and never over what Tyler has not committed.
-func TestLandingWaitsForTyler(t *testing.T) {
+// Work that no longer fits goes back to the builder, and never over what the user has not committed.
+func TestLandingWaitsForUser(t *testing.T) {
 	var h *shop
 	ready := make(chan struct{})
 	meddle := sync.OnceFunc(func() {
-		h.practice.write("shout.go", "package greet\n\n// Whisper is Tyler's.\nfunc Whisper() {}\n")
+		h.practice.write("shout.go", "package greet\n\n// Whisper is the user's.\nfunc Whisper() {}\n")
 		h.commit("the same file")
 	})
 	dirty := sync.OnceFunc(func() { h.practice.write("greet.go", h.read("greet.go")+"\n// not committed\n") })

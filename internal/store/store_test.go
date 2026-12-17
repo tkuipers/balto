@@ -20,7 +20,7 @@ func TestMigrateTwice(t *testing.T) {
 	}
 	var n int
 	db.Pool.QueryRow(ctx, "select count(*) from migrations").Scan(&n)
-	if n != 4 {
+	if n != 5 {
 		t.Fatalf("%d migrations", n)
 	}
 }
