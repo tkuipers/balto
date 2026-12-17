@@ -221,6 +221,15 @@ func TestMainScreen(t *testing.T) {
 	r.press("a")
 	r.shows("balto › ")
 
+	// Balto tests by itself, so nobody is at a desk, but it is not idle.
+	o = busy()
+	o.Desks[3].Working, o.Desks[5].Working, o.Queue, o.Desks[5].Waiting = nil, nil, nil, 0
+	o.Testing = []server.Testing{{Piece: 2, Title: "Count words", Project: "words", Purpose: "testing", Running: true, Since: before(7 * time.Minute)}}
+	r = start(t, 120, 30)
+	r.api.answers["/op/overview"] = o
+	r.settle(r.refresh())
+	r.shows("1 working", "Running tests", "Count words  the new tests", "7m", "on its own for")
+
 	// Everybody rests.
 	until := now.Add(time.Hour)
 	o = busy()

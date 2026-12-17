@@ -141,7 +141,7 @@ func (x *Model) counts() (busy, waiting int) {
 		busy += len(d.Working)
 		waiting += d.Waiting
 	}
-	return
+	return busy + len(x.over.Testing), waiting
 }
 
 // resting says why workers take no new work, if any does not.
@@ -180,7 +180,7 @@ func (x *Model) mood() run {
 		return run{"1 thing needs you", warn}
 	case needs > 1:
 		return run{fmt.Sprintf("%d things need you", needs), warn}
-	case busy+waiting+len(x.over.Testing) == 0:
+	case busy+waiting == 0:
 		return run{"nothing to do; press n to give it a spec", muted}
 	case busy == 0 && until != nil && !x.ready():
 		return run{"resting until " + clock(*until), muted}
@@ -376,6 +376,16 @@ func doing(s string) string {
 }
 
 func (x *Model) drawQueue(c *canvas, r rect) {
+	// Balto runs the tests itself, which can take long and needs no agent.
+	if t := x.over.Testing; len(t) > 0 {
+		c.heading(r.x, r.y, r.w, "Running tests", "this needs no agent")
+		shown := t[:min(len(t), max(1, r.h/3))]
+		for i, w := range shown {
+			doing := map[string]string{"testing": "the new tests, and all others", "breaking": "with bugs planted", "audit": "the auditor's tests", "landing": "once more, before landing"}[w.Purpose]
+			c.row(r.x+1, r.y+1+i, r.w-2, row{left: []run{{"● ", blue}, {fmt.Sprintf("%d ", w.Piece), muted}, {w.Title, text}, {"  " + doing, faint}}, right: []run{{x.since(w.Since), muted}}})
+		}
+		r.y, r.h = r.y+len(shown)+2, r.h-len(shown)-2
+	}
 	q := x.over.Queue
 	room := r.h - 1
 	note := ""
@@ -489,9 +499,6 @@ func (x *Model) drawSide(c *canvas, r rect, needs []server.Need) {
 		c.text(r.x, y+2, r.w, side(w), muted)
 	} else {
 		c.text(r.x, y+1, r.w, "start one with: balto worker", muted)
-	}
-	if len(o.Testing) > 0 {
-		c.runs(r.x, y+3, r.w, run{"● ", blue}, run{fmt.Sprintf("running tests for piece %d", o.Testing[0].Piece), text})
 	}
 	stuck := muted
 	if o.Stuck > 0 {

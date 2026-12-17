@@ -72,10 +72,12 @@ type (
 	}
 	// Testing is a test run by the server itself.
 	Testing struct {
-		Piece   int64  `json:"piece"`
-		Title   string `json:"title"`
-		Purpose string `json:"purpose"`
-		Running bool   `json:"running"`
+		Piece   int64     `json:"piece"`
+		Title   string    `json:"title"`
+		Purpose string    `json:"purpose"`
+		Running bool      `json:"running"`
+		Project string    `json:"project"`
+		Since   time.Time `json:"since"`
 	}
 	WorkerNow struct {
 		Name   string             `json:"name"`
@@ -208,7 +210,7 @@ func (s *Server) Overview(ctx context.Context) (o Overview, err error) {
 		if _, err = pgx.ForEachRow(rows, []any{&duty, &n}, func() error { desk(duty).Done += n; return nil }); err != nil {
 			return err
 		}
-		if rows, err = tx.Query(ctx, "select p.id, "+titled+", t.purpose, t.status = 'running' from test_runs t join pieces p on p.id = t.piece_id where t.status in ('queued', 'running') order by t.id"); err != nil {
+		if rows, err = tx.Query(ctx, "select p.id, "+titled+", t.purpose, t.status = 'running', w.name, t.created_at from test_runs t join pieces p on p.id = t.piece_id join runs r on r.id = p.run_id join projects w on w.id = r.project_id where t.status in ('queued', 'running') order by t.id"); err != nil {
 			return err
 		}
 		if o.Testing, err = pgx.CollectRows(rows, pgx.RowToStructByPos[Testing]); err != nil {
