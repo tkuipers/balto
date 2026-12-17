@@ -143,7 +143,7 @@ func (h *host) wait(piece int64) server.PieceDetail {
 }
 
 // setup creates a worker and a run before anything is allowed to crash.
-func (h *host) setup() (token string, piece int64) {
+func (h *host) setup(s0 ...server.Spec) (token string, piece int64) {
 	h.t.Helper()
 	s := h.now.Load()
 	token, err := s.AddWorker(ctx, "w")
@@ -151,7 +151,7 @@ func (h *host) setup() (token string, piece int64) {
 		_, err = s.CreateProject(ctx, "p")
 	}
 	if err == nil {
-		_, piece, err = s.StartRun(ctx, "p", spec)
+		_, piece, err = s.StartRun(ctx, "p", append(s0, spec)[0])
 	}
 	if err != nil {
 		h.t.Fatal(err)
@@ -227,53 +227,86 @@ func TestHangingAgent(t *testing.T) {
 
 // The server crashes just before, then just after, the first commit, the second, and so on.
 func TestCrashAtEveryCommit(t *testing.T) {
+	crashAtEveryCommit(t, 4, spec, &worker.Fake{}, func(h *host, d server.PieceDetail) string {
+		return once(d, "created", "plan_submitted", "plan_approved", "tests_submitted", "wrong_answers_submitted",
+			"result_submitted", "testing_passed", "audit_passed", "description_submitted", "description_approved", "landing_passed")
+	})
+}
+
+// The same, for a goal that is split in three: at the commits that approve the
+// split, accept the first piece, accept the last piece and wake the goal, and
+// accept the goal. BALTO_RANDOM_RUNS asks for every commit instead.
+func TestCrashAtEveryCommitWhileSplitting(t *testing.T) {
+	fake := &worker.Fake{Rules: []worker.Rule{{Duty: m.Design, Do: worker.DoSplit}}}
+	check := func(h *host, d server.PieceDetail) string {
+		if len(d.Pieces) != 3 {
+			return fmt.Sprintf("%d pieces", len(d.Pieces))
+		}
+		if bad := once(d, "created", "pieces_accepted", "landing_passed"); bad != "" {
+			return bad
+		}
+		for _, p := range d.Pieces {
+			var c server.PieceDetail
+			h.retry(func(s *server.Server) (err error) { c, err = s.Piece(ctx, p.Piece); return })
+			if bad := once(c, "created", "plan_submitted", "plan_approved", "result_submitted", "landing_passed"); bad != "" || c.State != m.Accepted {
+				return fmt.Sprintf("piece %d: %s %s", p.Piece, c.State, bad)
+			}
+		}
+		return ""
+	}
+	if os.Getenv("BALTO_RANDOM_RUNS") != "" {
+		crashAtEveryCommit(t, 2, splitSpec, fake, check)
+		return
+	}
+	at := make(chan struct{}, 4) // no more at once
+	for _, stage := range []string{"before", "after"} {
+		for _, c := range []struct {
+			name string
+			nth  int64
+		}{{"tool submit_plan_review", 1}, {"test done landing", 1}, {"test done landing", 3}, {"test done landing", 4}} {
+			t.Run(fmt.Sprint(stage, " ", c.name, " ", c.nth), func(t *testing.T) {
+				t.Parallel()
+				at <- struct{}{}
+				defer func() { <-at }()
+				var seen atomic.Int64
+				crashed, where := crashRun(t, splitSpec, fake, check, func(s, name string) bool {
+					return s == stage && name == c.name && seen.Add(1) == c.nth
+				})
+				if !crashed {
+					t.Fatalf("never crashed at %v", where)
+				}
+			})
+		}
+	}
+}
+
+// once says which of these events did not happen exactly once to a piece.
+func once(d server.PieceDetail, events ...string) string {
+	seen := map[string]int{}
+	for _, x := range d.History {
+		seen[x.Event]++
+	}
+	for _, e := range events {
+		if seen[e] != 1 {
+			return fmt.Sprintf("%s happened %d times", e, seen[e])
+		}
+	}
+	return ""
+}
+
+func crashAtEveryCommit(t *testing.T, lanes int, s server.Spec, fake *worker.Fake, check func(*host, server.PieceDetail) string) {
 	quiet := map[string]bool{"heartbeat": true, "sweep": true, "piece": true, "recover": true}
 	for _, stage := range []string{"before", "after"} {
-		for lane := range 4 {
+		for lane := range lanes {
 			t.Run(fmt.Sprint(stage, " ", lane), func(t *testing.T) {
 				t.Parallel()
 				crashes := 0
-				for n := lane; ; n += 4 {
+				for n := lane; ; n += lanes {
 					var count atomic.Int64
-					var armed, crashed atomic.Bool
-					var where atomic.Value
-					h := newHost(t, func(s, name string) error {
-						if s == stage && armed.Load() && !quiet[name] && count.Add(1) == int64(n+1) {
-							where.Store(name)
-							crashed.Store(true)
-							return errors.New("crash")
-						}
-						return nil
+					crashed, _ := crashRun(t, s, fake, check, func(st, name string) bool {
+						return st == stage && !quiet[name] && count.Add(1) == int64(n+1)
 					})
-					token, piece := h.setup()
-					armed.Store(true)
-					run, cancel := context.WithCancel(ctx)
-					done := make(chan error)
-					go func() { done <- h.work(run, token, &worker.Fake{}) }()
-					d := h.wait(piece)
-					armed.Store(false)
-					cancel()
-					if err := <-done; err != nil {
-						t.Fatalf("commit %d (%v): %v", n, where.Load(), err)
-					}
-					h.close()
-					if d.State != m.Accepted || len(d.Failed) != 0 {
-						for _, x := range d.History {
-							t.Log(x.At.Format("05.000"), x.Event, x.From, x.To, x.Charged, x.Reason)
-						}
-						t.Fatalf("commit %d (%v): %s %v", n, where.Load(), d.State, d.Failed)
-					}
-					seen := map[string]int{}
-					for _, x := range d.History {
-						seen[x.Event]++
-					}
-					for _, once := range []string{"created", "plan_submitted", "plan_approved", "tests_submitted", "wrong_answers_submitted",
-						"result_submitted", "testing_passed", "audit_passed", "description_submitted", "description_approved", "landing_passed"} {
-						if seen[once] != 1 {
-							t.Fatalf("commit %d (%v): %s happened %d times", n, where.Load(), once, seen[once])
-						}
-					}
-					if !crashed.Load() {
+					if !crashed {
 						break
 					}
 					crashes++
@@ -285,4 +318,39 @@ func TestCrashAtEveryCommit(t *testing.T) {
 			})
 		}
 	}
+}
+
+// crashRun does one run whose server crashes the first time crash says so, and
+// makes sure that the work still ends as it should.
+func crashRun(t *testing.T, s server.Spec, fake *worker.Fake, check func(*host, server.PieceDetail) string, crash func(stage, name string) bool) (bool, any) {
+	var armed, crashed atomic.Bool
+	var where atomic.Value
+	h := newHost(t, func(stage, name string) error {
+		if armed.Load() && !crashed.Load() && crash(stage, name) {
+			where.Store(name)
+			crashed.Store(true)
+			return errors.New("crash")
+		}
+		return nil
+	})
+	token, piece := h.setup(s)
+	armed.Store(true)
+	run, cancel := context.WithCancel(ctx)
+	done := make(chan error)
+	go func() { done <- h.work(run, token, fake) }()
+	d := h.wait(piece)
+	armed.Store(false)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("crash at %v: %v", where.Load(), err)
+	}
+	bad := check(h, d)
+	h.close()
+	if d.State != m.Accepted || len(d.Failed) != 0 || bad != "" {
+		for _, x := range d.History {
+			t.Log(x.At.Format("05.000"), x.Event, x.From, x.To, x.Charged, x.Reason)
+		}
+		t.Fatalf("crash at %v: %s %v %s", where.Load(), d.State, d.Failed, bad)
+	}
+	return crashed.Load(), where.Load()
 }

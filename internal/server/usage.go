@@ -63,7 +63,7 @@ func (s *Server) Allow(ctx context.Context, run int64, more int) error {
 	}
 	return s.db.Tx(ctx, "allow", func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `update runs set max_attempts = $2 + greatest(max_attempts, (select count(*) from attempts a join pieces g on g.id = a.piece_id
-			where g.run_id = runs.id and g.kind = 'goal')) where id = $1 and max_attempts is not null`, run, more)
+			where g.run_id = runs.id and g.kind <> 'plan')) where id = $1 and max_attempts is not null`, run, more)
 		if err == nil && tag.RowsAffected() == 0 {
 			return refuse("not_found", "run %d has no such limit", run)
 		}

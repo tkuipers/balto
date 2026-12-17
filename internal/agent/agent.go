@@ -24,7 +24,7 @@ var finishing = map[m.Duty][]string{
 	m.Analyse:      {"submit_changes"},
 	m.CheckChanges: {"submit_change_check"},
 
-	m.Design:           {"submit_plan"},
+	m.Design:           {"submit_plan", "submit_split"},
 	m.PlanReview:       {"submit_plan_review"},
 	m.Tests:            {"submit_tests"}, // with done
 	m.CheckTests:       {"submit_test_check"},
@@ -182,7 +182,22 @@ func init() {
 		"approach":     text("how to build it: the files and functions to change, and in which order. Only the builder sees this"),
 		"constraints?": text("what the builder must not do, or must keep in mind"),
 	})})
-	add("submit_plan_review", verdict("Accept the plan, or send it back."))
+	add("submit_split", mcp.Tool{Description: "Instead of a plan: split the piece into smaller ones, each built, tested and landed by itself. Only when one agent cannot do it: see your instructions. Your folder is not used.", Schema: shape(object{
+		"reason": text("why one agent cannot do this piece: it is too large to hold, or it has already failed as one piece"),
+		"pieces": list(shape(object{
+			"title":         text("a short name"),
+			"requirements":  list(requirement, "what this piece must do, in words that can be tested without the others"),
+			"out_of_scope?": text("what it leaves to other pieces"),
+			"after?":        list(number("the number of an earlier piece in this list, from 1"), "the pieces it needs; leave it empty if it can be built beside them"),
+		}), "at least two, in order"),
+		"cover": list(shape(object{
+			"requirement": number("a requirement of this piece"),
+			"pieces?":     list(number("the number of a piece in the list"), "the pieces that meet it"),
+			"finish?":     object{"type": "boolean", "description": "true if finishing this piece, once its pieces have landed, meets it or helps to"},
+		}), "one for each requirement of this piece"),
+		"finish": text("what is left to do once the pieces have landed"),
+	})})
+	add("submit_plan_review", verdict("Accept the plan or the split, or send it back."))
 	add("submit_tests", mcp.Tool{Description: "Hand in tests from your folder. Hand in the examples first, then the hidden tests. Set done with the last ones. Each must compile against the empty functions, and fail there.", Schema: shape(object{
 		"tests": list(shape(object{
 			"requirement": number("the requirement it tests"),
@@ -233,7 +248,7 @@ func init() {
 }
 
 var toolsFor = map[m.Duty][]string{
-	m.Design:           {"get_piece", "submit_plan", "+change", "+run"},
+	m.Design:           {"get_piece", "submit_plan", "submit_split", "+change", "+run"},
 	m.PlanReview:       {"get_piece", "submit_plan_review"},
 	m.Tests:            {"get_piece", "submit_tests", "+change", "+run"},
 	m.CheckTests:       {"get_piece", "submit_test_check"},

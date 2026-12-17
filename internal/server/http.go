@@ -70,6 +70,7 @@ type (
 	}
 	VersionReply struct{ Version int }
 	NeedsReply   struct{ Needs []Need }
+	TreeReply    struct{ Pieces []TreeLine }
 	RunRequest   struct {
 		Run    int64
 		Action string
@@ -253,5 +254,9 @@ func (s *Server) OperatorHandler() http.Handler {
 	handle(mux, "/op/desk", func(r *http.Request, q NameRequest) (DeskDetail, error) { return s.Desk(r.Context(), q.Name) })
 	handle(mux, "/op/agent", func(r *http.Request, q AttemptRequest) (AgentLog, error) { return s.AgentLog(r.Context(), q.Attempt) })
 	handle(mux, "/op/status", func(r *http.Request, _ Empty) (Status, error) { return s.Status(r.Context()) })
+	handle(mux, "/op/tree", func(r *http.Request, q RunRequest) (TreeReply, error) {
+		t, err := s.Tree(r.Context(), q.Run)
+		return TreeReply{t}, err
+	})
 	return mux
 }

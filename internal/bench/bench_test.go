@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -538,5 +539,96 @@ func TestCrashWhileLanding(t *testing.T) {
 				t.Fatalf("%q, and the record says %s", log, d.Commit)
 			}
 		})
+	}
+}
+
+// A goal split in two lands as three commits, in order, and the project builds after each.
+func TestSplitLandsInOrder(t *testing.T) {
+	const loud = "package greet\n\nimport \"strings\"\n\n// Shout greets somebody in capitals. Without a name it returns HELLO!\nfunc Shout(name string) string { return strings.ToUpper(Hello(name)) + \"!\" }\n"
+	h := open(t, func(c *caller, j server.Job) bool {
+		v := c.view
+		switch {
+		case v.Spec.Title == spec.Title && j.Duty == m.Design && !v.Finishing:
+			c.ok("get_piece", object{})
+			c.ok("submit_split", object{"reason": "two people want it at once", "finish": "check that it reads well",
+				"pieces": []object{
+					{"title": "Shout a name", "requirements": []object{{"text": spec.Requirements[0].Text}}},
+					{"title": "Shout no name", "requirements": []object{{"text": spec.Requirements[1].Text}}, "after": []int{1}}},
+				"cover": []object{{"requirement": 1, "pieces": []int{1}}, {"requirement": 2, "pieces": []int{2}}, {"requirement": 3, "finish": true}}})
+		case v.Spec.Title == spec.Title && j.Duty == m.Design:
+			if len(v.Pieces) != 2 || v.Pieces[1].Interface == "" {
+				c.t.Errorf("the architect does not see the pieces: %+v", v.Pieces)
+			}
+			c.ok("submit_plan", object{"interface": "func Shout(name string) string // in shout.go, already there", "approach": "check it"})
+		case v.Spec.Title == spec.Title && j.Duty == m.Build:
+			c.ok("submit_result", object{}) // the pieces did it all
+		case v.Spec.Title == spec.Title:
+			if j.Duty == m.CheckTests && !slices.ContainsFunc(v.Tests, func(t server.TestCase) bool { return t.Passes }) {
+				c.t.Error("the test checker is not told which tests pass already")
+			}
+			return false
+		case j.Duty == m.Design:
+			if v.Spec.Title == "Shout a name" {
+				c.write("shout.go", emptyShout)
+			} else if len(v.After) != 1 || !strings.Contains(v.After[0].Interface, "Shout") {
+				c.t.Errorf("the second piece does not see the first: %+v", v.After)
+			}
+			c.ok("submit_plan", object{"interface": "func Shout(name string) string // in shout.go", "approach": "use Hello"})
+		case j.Duty == m.Tests:
+			n := map[string]string{"Shout a name": "1", "Shout no name": "2"}[v.Spec.Title]
+			x := map[string][2]string{"1": {"Ann", "HELLO, ANN!"}, "2": {"", "HELLO!"}}[n]
+			c.write("shout"+n+"_test.go", goTest("TestShout"+n, x[0], x[1]))
+			c.ok("submit_tests", object{"done": true, "tests": []object{{"requirement": 1, "kind": "example", "file": "shout" + n + "_test.go", "test": "TestShout" + n}}})
+		case j.Duty == m.Build:
+			c.write("shout.go", map[string]string{"Shout a name": loud, "Shout no name": goodShout}[v.Spec.Title])
+			c.ok("submit_result", object{})
+		case j.Duty == m.WrongAnswers && v.Spec.Title == "Shout a name":
+			c.breakIt(1, "strings.ToUpper(Hello(name))", "strings.ToUpper(Hello(name)+\" \")", "Ann", "HELLO, ANN!")
+			c.ok("submit_wrong_answers", object{})
+		case j.Duty == m.WrongAnswers:
+			c.breakIt(1, "\"HELLO!\"", "\"HELLO, !\"", "", "HELLO!")
+			c.ok("submit_wrong_answers", object{})
+		case j.Duty == m.Audit:
+			in, want := "Bob", "HELLO, BOB!"
+			if v.Spec.Title == "Shout no name" {
+				in, want = "", "HELLO!"
+			}
+			c.write("audit_test.go", goTest("TestAudit", in, want))
+			var mine struct{ Tests []int64 }
+			json.Unmarshal([]byte(c.ok("submit_tests", object{"tests": []object{{"requirement": 1, "file": "audit_test.go", "test": "TestAudit"}}})), &mine)
+			c.solution()
+			if len(mine.Tests) == 1 {
+				c.ok("submit_verdict", object{"pass": true, "evidence": []object{{"requirement": 1, "tests": mine.Tests}}})
+			}
+		default:
+			return false
+		}
+		return true
+	})
+	var d server.PieceDetail
+	for end := time.Now().Add(15 * time.Minute); d.State != m.Accepted; time.Sleep(time.Second) {
+		var err error
+		if d, err = h.now.Load().Piece(context.Background(), h.piece); err != nil && !errors.Is(err, store.ErrCrashed) {
+			t.Fatal(err)
+		}
+		if d.State == m.Stuck || time.Now().After(end) {
+			t.Fatalf("%s: %s", d.State, history(d))
+		}
+	}
+	if log := h.git("log", "--format=%s"); log != "Shout a greeting\nShout no name\nShout a name\nfirst" {
+		t.Fatal(log)
+	}
+	if h.read("shout.go") != goodShout {
+		t.Fatal(h.read("shout.go"))
+	}
+	for _, commit := range strings.Fields(h.git("log", "--format=%H", "-3")) {
+		dir := t.TempDir()
+		h.git("worktree", "add", "-q", "--detach", dir, commit)
+		cmd := exec.Command("go", "vet", "./...")
+		cmd.Dir, cmd.Env = dir, append(os.Environ(), "GOFLAGS=-mod=mod", "GOTOOLCHAIN=local")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s does not build: %s", commit, out)
+		}
+		h.git("worktree", "remove", "--force", dir)
 	}
 }

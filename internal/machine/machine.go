@@ -26,12 +26,13 @@ const (
 	Auditing    State = "auditing"
 	Describing  State = "describing"
 	Landing     State = "landing"
+	Waiting     State = "waiting" // split: waits for its pieces to be accepted
 	Accepted    State = "accepted"
 	Stuck       State = "stuck"
 	Withdrawn   State = "withdrawn"
 )
 
-var States = []State{Talking, CheckingSpec, Ready, Analysing, HandedOff, Designing, Building, Testing, Arbitration, Breaking, Auditing, Describing, Landing, Accepted, Stuck, Withdrawn}
+var States = []State{Talking, CheckingSpec, Ready, Analysing, HandedOff, Designing, Building, Testing, Arbitration, Breaking, Auditing, Describing, Landing, Waiting, Accepted, Stuck, Withdrawn}
 
 type Role string
 
@@ -132,16 +133,17 @@ type Have struct {
 }
 
 type Snapshot struct {
-	State  State
-	Left   State // where retry returns to; set only when Stuck
-	Failed map[Role]int
-	Lost   int
-	Judged []int // numbers of the requirements that code cannot test
-	Change bool  // a conversation about a project that already has work in it
-	Late   bool  // the breaker breaks the finished solution, instead of writing wrong answers beforehand
-	Unread int   // how often an auditor has sent the spec back since the user last did something
-	Live   []JobKey
-	Have   Have
+	State   State
+	Left    State // where retry returns to; set only when Stuck
+	Failed  map[Role]int
+	Lost    int
+	Judged  []int // numbers of the requirements that code cannot test
+	Change  bool  // a conversation about a project that already has work in it
+	Late    bool  // the breaker breaks the finished solution, instead of writing wrong answers beforehand
+	Unread  int   // how often an auditor has sent the spec back since the user last did something
+	Blocked bool  // it waits for other pieces to be accepted before it starts
+	Live    []JobKey
+	Have    Have
 }
 
 type Kind string
@@ -196,6 +198,10 @@ const (
 	JobLost          Kind = "job_lost"
 	RunCancelled     Kind = "run_cancelled"
 	Retried          Kind = "retried"
+
+	PiecesAccepted Kind = "pieces_accepted" // every piece of a split is accepted
+	Unblocked      Kind = "unblocked"       // every piece that it comes after is accepted
+	NotWanted      Kind = "not_wanted"      // its parent is planned again, and no longer needs it
 )
 
 var Kinds = []Kind{Opened, Spoke, Answered, SaidReady, SpecEdited, SpecSent, SignedOff, SpecClear, SpecUnclear,
@@ -204,7 +210,7 @@ var Kinds = []Kind{Opened, Spoke, Answered, SaidReady, SpecEdited, SpecSent, Sig
 	ResultSubmitted, TestsBad, SolutionFailed, TestQuestioned, RuledImpl, RuledTest, TestingPassed, BreaksCaught, BreaksBad, Conflict,
 	AuditSubmitted, AuditVoid, AuditPassed, AuditFailed, JudgePassed,
 	JudgeFailed, DescSubmitted, DescApproved, DescRejected, MismatchReported, LandingPassed,
-	LandingFailed, LandingRefused, JobFailed, JobLost, RunCancelled, Retried}
+	LandingFailed, LandingRefused, JobFailed, JobLost, RunCancelled, Retried, PiecesAccepted, Unblocked, NotWanted}
 
 // Event is something that happened to a piece. Job is needed by JobFailed,
 // JobLost, the judge events and the audit results; other job events imply it.
@@ -217,6 +223,7 @@ type Event struct {
 	Ask       bool // ChangesApproved: the user must decide something first
 	NeedTests bool // RuledImpl, RuledTest: a requirement has no test left
 	NeedPlan  bool // Conflict: the plan no longer fits either
+	Split     bool // PlanApproved: the plan splits the piece
 }
 
 type Decision struct {
@@ -279,7 +286,7 @@ func Want(s Snapshot) []JobKey {
 		need(!h.Changes, Analyse)
 		need(h.Changes, CheckChanges)
 	case Designing:
-		need(!h.Plan, Design)
+		need(!h.Plan && !s.Blocked, Design)
 		need(h.Plan && !h.PlanOK, PlanReview)
 	case Building:
 		need(!h.Tests, Tests)
@@ -459,7 +466,19 @@ func Next(s Snapshot, e Event) (Decision, error) {
 		h.Plan = true
 	case PlanApproved:
 		h.PlanOK = true
-		a.State = Building
+		if a.State = Building; e.Split {
+			a.State, a.Have = Waiting, Have{}
+		}
+	case PiecesAccepted:
+		if s.State != Waiting {
+			return refuse()
+		}
+		a.State, a.Have = Designing, Have{}
+		a.Failed, a.Lost = map[Role]int{}, 0
+	case Unblocked:
+		if s.State != Designing || s.Blocked {
+			return refuse()
+		}
 	case PlanRejected:
 		h.Plan = false
 		d.Charge = Architect
@@ -531,7 +550,7 @@ func Next(s Snapshot, e Event) (Decision, error) {
 		a.Left, a.State = Landing, Stuck
 	case JobFailed, JobLost:
 		d.Charge = e.Job.Duty.Role()
-	case RunCancelled:
+	case RunCancelled, NotWanted:
 		if s.State.Final() || s.State == "" {
 			return refuse()
 		}

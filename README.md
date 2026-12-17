@@ -4,7 +4,7 @@ An autonomous agent swarm harness. It takes a goal of any size, splits it into p
 
 Named after the sled dog of the 1925 serum run.
 
-Status: stage 2a. Real agents plan, build, test and audit one feature at a time in a Go repository, and land it on `main`. The design is in [docs/design.md](docs/design.md).
+Status: stage 2a, with splitting. Real agents plan, build, test and audit features in a Go repository, and land them on `main`. An architect may split a piece that is too large for one agent; each smaller piece lands by itself, and the larger one is then finished on top of them. The design is in [docs/design.md](docs/design.md).
 
 ## Give it work
 
@@ -65,7 +65,7 @@ Here the planner is a script. It understands:
 
 Then sign it off, and watch. Plan something for the same project again to add to it or change it, and `./balto changes demo` to see what the analyst made of it. A finished requirement cannot be changed yet; that is stage 1c.
 
-`examples/scenario.json` makes the first build wrong and the second unreliable, so that you can see both get caught. A rule's `do` is one of `bad`, `unfair`, `flaky`, `mismatch`, `silent`, `hang`, `outage` or `crash`. To skip the conversation, use `./balto plan demo --from examples/spec.json`.
+`examples/scenario.json` makes the first build wrong and the second unreliable, so that you can see both get caught. A rule's `do` is one of `bad`, `unfair`, `flaky`, `mismatch`, `silent`, `hang`, `outage`, `crash` or `split`. With `examples/split.json` as the worker's `scenario`, the architect splits a piece into one piece for each requirement that can be tested, the last one waiting for the first; `./balto tree RUN` shows them, and on the screen enter opens a piece from the one it was split from. To skip the conversation, use `./balto plan demo --from examples/spec.json`.
 
 ## Tests
 

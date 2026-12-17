@@ -305,6 +305,10 @@ type PieceDetail struct {
 	Project     string          `json:"project"`
 	Proof       []Proof         `json:"proof"`
 	Working     []Working       `json:"working"`
+	Parent      *int64          `json:"parent,omitempty"`       // the piece it was split from
+	After       []int64         `json:"after,omitempty"`        // the pieces it comes after
+	Pieces      []TreeLine      `json:"pieces,omitempty"`       // its own pieces, if it was split
+	SplitReason string          `json:"split_reason,omitempty"` // why it was split, the last time
 }
 
 func (s *Server) Piece(ctx context.Context, id int64) (d PieceDetail, err error) {
@@ -329,6 +333,18 @@ func (s *Server) Piece(ctx context.Context, id int64) (d PieceDetail, err error)
 		}
 		if d.Working, err = working(ctx, tx, "p.id = $1", id); err != nil {
 			return err
+		}
+		d.Parent = p.Parent
+		if err := tx.QueryRow(ctx, "select coalesce(array_agg(after_id order by after_id), '{}') from piece_after where piece_id = $1", id).Scan(&d.After); err != nil {
+			return err
+		}
+		if d.Pieces, err = treeLines(ctx, tx, "p.parent_id = $1", id); err != nil {
+			return err
+		}
+		if sp, err := lastSplit(ctx, tx, id); err != nil {
+			return err
+		} else if sp != nil {
+			d.SplitReason = sp.Reason
 		}
 		if d.State == m.Accepted {
 			d.Description = &Description{}

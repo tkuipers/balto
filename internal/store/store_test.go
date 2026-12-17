@@ -20,7 +20,7 @@ func TestMigrateTwice(t *testing.T) {
 	}
 	var n int
 	db.Pool.QueryRow(ctx, "select count(*) from migrations").Scan(&n)
-	if n != 5 {
+	if n != 6 {
 		t.Fatalf("%d migrations", n)
 	}
 }
@@ -32,6 +32,7 @@ func TestDatabaseRefusesBadRows(t *testing.T) {
 		insert into projects (name, created_at) values ('p', now());
 		insert into runs (project_id, status, created_at) values (1, 'active', now());
 		insert into pieces (run_id, state, created_at) values (1, 'building', now());
+		insert into runs (project_id, status, created_at) values (1, 'active', now());
 		insert into workers (name, token_hash, created_at) values ('w', 'x', now());
 		insert into jobs (piece_id, duty, created_at, ready_at) values (1, 'build', now(), now());
 		insert into attempts (job_id, piece_id, duty, worker_id, model, family, strength, independence, token_hash, started_at, deadline)
@@ -49,6 +50,10 @@ func TestDatabaseRefusesBadRows(t *testing.T) {
 		"tool_calls_pkey":               "insert into tool_calls values (1, 'a', 'x', '{}', now())",
 		"accepted_has_result":           "update pieces set state = 'accepted'",
 		"stuck_knows_where":             "update pieces set state = 'stuck'",
+		"parent_in_run":                 "insert into pieces (run_id, kind, parent_id, position, depth, created_at) values (2, 'piece', 1, 1, 1, now())",
+		"pieces_have_parents":           "insert into pieces (run_id, kind, created_at) values (1, 'piece', now())",
+		"piece_after_check": `insert into pieces (run_id, kind, parent_id, position, depth, created_at) values (1, 'piece', 1, 1, 1, now());
+			insert into piece_after values (1, 2)`,
 		"one_live_attempt": `insert into attempts (job_id, piece_id, duty, worker_id, model, family, strength, independence, token_hash, started_at, deadline)
 			values (1, 1, 'build', 1, 'm', 'f', 'cheap', 0, 'z', now(), now())`,
 	} {

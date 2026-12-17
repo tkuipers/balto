@@ -182,13 +182,16 @@ func TestEverySize(t *testing.T) {
 	frames := os.Getenv("BALTO_FRAMES") // a folder to write the screens to, to look at them
 	for name, keys := range map[string][]string{
 		"main": nil, "queue": {"tab", "down", "down"}, "needs": {"tab", "tab"}, "desk": {"right", "enter"}, "piece": {"tab", "enter", "down", "down", "down"}, "tests": {"tab", "enter", "enter"},
-		"patch": {"tab", "enter", "d"}, "spec": {"p", "enter"}, "projects": {"p"}, "new-project": {"p", "c"}, "help": {"?"}, "sign-off": {"p", "enter", "ctrl+s"},
+		"patch": {"tab", "enter", "d"}, "spec": {"p", "enter"}, "projects": {"p"}, "new-project": {"p", "c"}, "help": {"?"}, "sign-off": {"p", "enter", "ctrl+s"}, "split": {"tab", "enter", "down", "down"},
 	} {
 		for _, size := range [][2]int{{120, 30}, {80, 24}, {72, 20}, {100, 26}, {112, 28}, {200, 60}, {73, 70}, {250, 21}, {40, 10}, {1, 1}, {0, 0}} {
 			r := start(t, size[0], size[1])
 			if name == "needs" {
 				r.over.Needs = []server.Need{{Project: "balto", Kind: "reply"}, {Project: "words", Piece: 9, Kind: "stuck"}, {Project: "words", Kind: "wait", What: "resting"}}
 				r.api.answers["/op/overview"] = r.over
+			}
+			if name == "split" {
+				r.api.answers["/op/piece"] = manyPieces()
 			}
 			r.press(keys...)
 			lines := strings.Split(r.draw().String(), "\n")
@@ -284,6 +287,50 @@ func TestPiece(t *testing.T) {
 	r.write("use slices")
 	r.press("enter")
 	r.called("/op/piece/retry {\"Piece\":2,\"Guidance\":\"use slices\"}")
+}
+
+// A split piece lists its pieces, and enter opens one.
+func TestSplitPiece(t *testing.T) {
+	r := start(t, 120, 40)
+	p := somePiece()
+	parent := int64(1)
+	p.Parent, p.SplitReason = &parent, "too large for one agent"
+	p.Pieces = []server.TreeLine{{Piece: 5, Title: "Count the words", State: m.Building}, {Piece: 6, Title: "Show the counts", State: m.Designing, After: []int64{5}}}
+	r.api.answers["/op/piece"] = p
+	o := busy()
+	o.Queue = append(o.Queue, server.Queued{Desk: "architect", Duty: m.Design, Piece: 6, Project: "words", Title: "Show the counts", Since: before(time.Minute), Why: "after 5"})
+	r.api.answers["/op/overview"] = o
+	r.settle(r.refresh())
+	r.shows("after 5")
+	r.press("tab", "enter")
+	r.shows("piece 1 ›", "Its pieces", "too large for one agent", "Count the words", "after 5")
+	for range len(p.Proof) + 1 {
+		r.press("down")
+	}
+	r.press("enter")
+	r.called("/op/piece {\"Piece\":6,\"Guidance\":\"\"}")
+
+	// The selected one stays in view, however many there are.
+	r = start(t, 120, 30)
+	r.api.answers["/op/piece"] = manyPieces()
+	r.press("tab", "enter")
+	for range len(p.Proof) + 20 {
+		r.press("down")
+	}
+	r.shows("part 20")
+}
+
+func manyPieces() *server.PieceDetail {
+	p := somePiece()
+	p.State, p.SplitReason = m.Waiting, "too large for one agent"
+	for i := range 20 {
+		l := server.TreeLine{Piece: int64(50 + i), Title: fmt.Sprintf("Show the words, part %d", i+1), State: m.Building}
+		if i > 2 {
+			l.State, l.After = m.Designing, []int64{50, 51}
+		}
+		p.Pieces = append(p.Pieces, l)
+	}
+	return p
 }
 
 func TestFeedingASpec(t *testing.T) {

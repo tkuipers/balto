@@ -115,7 +115,9 @@ func (s *sim) advance(w *simWorker, i int) {
 		return
 	}
 	s.must(err, q.tool)
-	if !ans.OK && ans.Error.Code != "tests_running" {
+	// A split made before the user changed the spec may no longer cover it.
+	stale := q.tool == "submit_split" && ans.Error != nil && ans.Error.Code == "not_covered"
+	if !ans.OK && ans.Error.Code != "tests_running" && !stale {
 		s.Fatalf("seed %d: %s refused: %s", s.seed, q.tool, ans.Error.Message)
 	}
 	a.last, a.lastAns = &q, ans
@@ -140,7 +142,9 @@ func (s *sim) step() {
 		s.must(err, "claim")
 		for _, j := range jobs {
 			do := ""
-			if r.IntN(100) < 22 {
+			if j.Duty == m.Design && r.IntN(3) == 0 {
+				do = worker.DoSplit
+			} else if r.IntN(100) < 22 {
 				options := []string{worker.DoBad, worker.DoSilent}
 				if j.Duty == m.Tests || j.Duty == m.Audit {
 					options = append(options, worker.DoUnfair, worker.DoUnfair)
@@ -298,7 +302,7 @@ func (s *sim) look() m.State {
 	if (runs == 1) != (m.WantRun(p.Snap) != "") {
 		s.Fatalf("seed %d: a %s piece has %d test runs", s.seed, st, runs)
 	}
-	if st != m.Accepted && st != m.Stuck && st != m.Withdrawn && len(want)+runs == 0 {
+	if st != m.Accepted && st != m.Stuck && st != m.Withdrawn && st != m.Waiting && len(want)+runs == 0 {
 		s.Fatalf("seed %d: a %s piece is waiting for nothing", s.seed, st)
 	}
 	if (st == m.Accepted) != (p.RunStatus == "finished") {
@@ -314,7 +318,7 @@ func (s *sim) look() m.State {
 	return st
 }
 
-var steps atomic.Int64
+var steps, splits atomic.Int64
 
 // lookAtPlan checks the conversation, if there is one.
 func (s *sim) lookAtPlan(tx pgx.Tx) {
@@ -341,19 +345,28 @@ func (s *sim) lookAtPlan(tx pgx.Tx) {
 }
 
 func (s *sim) play() m.State {
-	retried := false
-	for range 5000 {
+	retried := map[int64]bool{}
+	for range 8000 {
 		steps.Add(1)
 		s.step()
-		switch st := s.check(); st {
-		case m.Accepted, m.Withdrawn:
+		bad, err := splitProblems(s.db)
+		s.must(err, "split rules")
+		if len(bad) > 0 {
+			s.Fatalf("seed %d: %s", s.seed, strings.Join(bad, "; "))
+		}
+		var stuck int64
+		if err := s.db.Pool.QueryRow(ctx, "select id from pieces where run_id = $1 and state = 'stuck' order by id limit 1", s.run).Scan(&stuck); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			s.must(err, "stuck")
+		}
+		switch st := s.check(); {
+		case st == m.Accepted || st == m.Withdrawn:
 			return st
-		case m.Stuck:
-			if retried {
-				return st
+		case stuck != 0:
+			if retried[stuck] {
+				return m.Stuck
 			}
-			retried = true
-			s.must(s.Retry(ctx, s.piece, "try again"), "retry")
+			retried[stuck] = true
+			s.must(s.Retry(ctx, stuck, "try again"), "retry")
 		default:
 			if s.paused && s.rnd.IntN(10) == 0 {
 				s.must(s.SetRun(ctx, s.run, "resume"), "resume")
@@ -405,6 +418,11 @@ func TestRandomRuns(t *testing.T) {
 					s.must(err, "start")
 					c, _ := ended.LoadOrStore(s.play(), &atomic.Int64{})
 					c.(*atomic.Int64).Add(1)
+					var split bool
+					s.must(r.db.Pool.QueryRow(ctx, "select exists (select from pieces where run_id = $1 and kind = 'piece')", s.run).Scan(&split), "split")
+					if split {
+						splits.Add(1)
+					}
 					for _, w := range workers {
 						for len(w.agents) > 0 {
 							s.drop(w, 0)
@@ -414,6 +432,6 @@ func TestRandomRuns(t *testing.T) {
 			})
 		}
 	})
-	t.Logf("%d steps", steps.Load())
+	t.Logf("%d steps, %d runs split", steps.Load(), splits.Load())
 	ended.Range(func(k, v any) bool { t.Logf("%s: %d", k, v.(*atomic.Int64).Load()); return true })
 }

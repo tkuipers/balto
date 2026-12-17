@@ -309,3 +309,41 @@ func TestRefusals(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 }
+
+// A split run, as the commands show it.
+func TestTree(t *testing.T) {
+	c := newCLI(t)
+	addr := freePort(t)
+	c.process("serve", "--listen", addr)
+	token := c.do("worker", "add", "laptop")
+	c.process("worker", "--config", c.write("worker.json", map[string]any{
+		"server": "http://" + addr, "token": token, "slots": 4, "scenario": c.write("split.json", map[string]any{"rules": []map[string]string{{"duty": "design", "do": "split"}}}),
+		"models": []map[string]string{{"name": "a1", "family": "a", "strength": "cheap"}, {"name": "b1", "family": "b", "strength": "strong"}}}))
+	c.do("project", "create", "demo")
+	c.do("plan", "demo", "--from", c.write("spec.json", map[string]any{"title": "Two", "requirements": []map[string]any{
+		{"text": "first 1=2"}, {"text": "second 3=4"}}}), "--yes")
+	var st server.Status
+	json.Unmarshal([]byte(c.do("status", "--json")), &st)
+	run := fmt.Sprint(st.Pieces[0].Run)
+	var lines []server.TreeLine
+	for end := time.Now().Add(3 * time.Minute); len(lines) == 0 || lines[0].State != "accepted"; time.Sleep(300 * time.Millisecond) {
+		out, err := c.try("tree", run, "--json")
+		if err == nil {
+			json.Unmarshal([]byte(out), &lines)
+		}
+		if time.Now().After(end) {
+			t.Fatalf("not finished: %s", out)
+		}
+	}
+	want := fmt.Sprintf("piece %d  accepted  Two\n  piece %d  accepted  Two, part 1\n  piece %d  accepted  Two, part 2  (after %d)",
+		lines[0].Piece, lines[1].Piece, lines[2].Piece, lines[1].Piece)
+	if out := c.do("tree", run); out != want {
+		t.Fatalf("got\n%s\nwant\n%s", out, want)
+	}
+	if out := c.do("piece", fmt.Sprint(lines[0].Piece)); !strings.Contains(out, "split, because") || !strings.Contains(out, fmt.Sprintf("piece %d  accepted", lines[1].Piece)) {
+		t.Fatal(out)
+	}
+	if out := c.do("piece", fmt.Sprint(lines[2].Piece)); !strings.Contains(out, fmt.Sprintf("part of piece %d", lines[0].Piece)) || !strings.Contains(out, fmt.Sprintf("after %d", lines[1].Piece)) {
+		t.Fatal(out)
+	}
+}

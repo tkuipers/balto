@@ -28,6 +28,7 @@ type work struct {
 	Attempt           *int64
 	TestsAttempt      *int64
 	Lease             int
+	finishing         bool // its pieces have landed, so its tests may already pass without it
 
 	kind     kind.Kind
 	ground   kind.Ground
@@ -110,8 +111,9 @@ func (s *Server) claimRun(ctx context.Context) (*work, error) {
 
 func (s *Server) load(ctx context.Context, tx pgx.Tx, w *work) error {
 	var work string
-	err := tx.QueryRow(ctx, `select r.solution, j.kind, j.id, p.base, p.stub from results r join pieces p on p.id = r.piece_id
-		join runs u on u.id = p.run_id join projects j on j.id = u.project_id where r.id = $1`, w.Result).Scan(&w.solution, &work, &w.ground.Project, &w.ground.Base, &w.ground.Empty)
+	err := tx.QueryRow(ctx, `select r.solution, j.kind, j.id, p.base, p.stub, exists (select from pieces where parent_id = p.id and state <> 'withdrawn')
+		from results r join pieces p on p.id = r.piece_id
+		join runs u on u.id = p.run_id join projects j on j.id = u.project_id where r.id = $1`, w.Result).Scan(&w.solution, &work, &w.ground.Project, &w.ground.Base, &w.ground.Empty, &w.finishing)
 	if err != nil {
 		return err
 	}
@@ -119,9 +121,9 @@ func (s *Server) load(ctx context.Context, tx pgx.Tx, w *work) error {
 		return err
 	}
 	// An audit run tries only that attempt's new tests.
-	sql, arg := "select id, kind, requirement, body from ("+engine.ActiveTests+") t order by id", w.Piece
+	sql, arg := "select id, kind, requirement, body, already_passes from ("+engine.ActiveTests+") t order by id", w.Piece
 	if w.Purpose == "audit" {
-		sql, arg = "select id, kind, requirement, body from tests where attempt_id = $1 and valid is null order by id", *w.Attempt
+		sql, arg = "select id, kind, requirement, body, already_passes from tests where attempt_id = $1 and valid is null order by id", *w.Attempt
 	}
 	rows, err := tx.Query(ctx, sql, arg)
 	if err != nil {
@@ -274,7 +276,7 @@ func (w *work) testTheTests(ctx context.Context, f *findings) (string, error) {
 			}
 			rejected = rejected || first != ""
 		}
-		if !rejected && !audit && len(w.tested) > 0 {
+		if !rejected && !audit && len(w.tested) > 0 && !(i == 0 && w.finishing) {
 			return "every test passes " + names[i], nil
 		}
 	}

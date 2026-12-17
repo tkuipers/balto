@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -136,7 +137,7 @@ func (s *Server) queue(ctx context.Context, tx pgx.Tx) ([]Queued, error) {
 	rows, err := tx.Query(ctx, "with able as (select c.kind, c.duty, v.paused from worker_can c join workers v on v.id = c.worker_id where not v.revoked and v.last_seen > $2) "+
 		"select '', j.duty, p.id, w.name, "+titled+`, j.created_at,
 			case when r.status = 'paused' then 'paused'
-				when p.kind = 'goal' and r.max_attempts <= (select count(*) from attempts a join pieces g on g.id = a.piece_id where g.run_id = r.id and g.kind = 'goal') then 'at its limit'
+				when p.kind <> 'plan' and r.max_attempts <= (select count(*) from attempts a join pieces g on g.id = a.piece_id where g.run_id = r.id and g.kind <> 'plan') then 'at its limit'
 				when j.ready_at > $1 then 'tries again soon'
 				when exists (select from able v where v.kind = w.kind and v.duty in ('', j.duty) and v.paused = '') then ''
 				when exists (select from able v where v.kind = w.kind and v.duty in ('', j.duty)) then 'resting'
@@ -148,6 +149,19 @@ func (s *Server) queue(ctx context.Context, tx pgx.Tx) ([]Queued, error) {
 		return nil, err
 	}
 	q, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Queued])
+	if err != nil {
+		return nil, err
+	}
+	// A piece that waits for others has no job yet.
+	rows, err = tx.Query(ctx, "select '', 'design', p.id, w.name, "+titled+`, p.created_at, 'after ' || string_agg(b.id::text, ', ' order by b.id)
+		from pieces p join piece_after a on a.piece_id = p.id join pieces b on b.id = a.after_id and b.state <> 'accepted'
+		join runs r on r.id = p.run_id join projects w on w.id = r.project_id
+		where p.state = 'designing' and r.status in ('active', 'paused') group by p.id, w.name order by p.id`)
+	if err != nil {
+		return nil, err
+	}
+	after, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Queued])
+	q = append(q, after...)
 	for i := range q {
 		q[i].Desk = deskOf(q[i].Duty)
 	}
@@ -180,7 +194,9 @@ func (s *Server) Overview(ctx context.Context) (o Overview, err error) {
 			return err
 		}
 		for _, q := range o.Queue {
-			desk(q.Duty).Waiting++
+			if !strings.HasPrefix(q.Why, "after ") {
+				desk(q.Duty).Waiting++
+			}
 		}
 		rows, err := tx.Query(ctx, "select duty, count(*) from attempts where outcome = 'done' and ended_at >= $1 group by duty", s.midnight())
 		if err != nil {
@@ -205,8 +221,8 @@ func (s *Server) Overview(ctx context.Context) (o Overview, err error) {
 			return err
 		}
 		if rows, err = tx.Query(ctx, `select w.name, w.repo,
-			(select count(*) from pieces p join runs r on r.id = p.run_id where r.project_id = w.id and p.kind = 'goal' and p.state not in ('accepted', 'withdrawn')),
-			(select count(*) from pieces p join runs r on r.id = p.run_id where r.project_id = w.id and p.kind = 'goal' and p.state = 'accepted'),
+			(select count(*) from pieces p join runs r on r.id = p.run_id where r.project_id = w.id and p.kind <> 'plan' and p.state not in ('accepted', 'withdrawn')),
+			(select count(*) from pieces p join runs r on r.id = p.run_id where r.project_id = w.id and p.kind <> 'plan' and p.state = 'accepted'),
 			coalesce((select p.state from conversations c join pieces p on p.id = c.piece_id where c.project_id = w.id and not c.closed), '')
 			from projects w order by w.id`); err != nil {
 			return err

@@ -253,7 +253,7 @@ func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, er
 			from jobs j
 			join pieces p on p.id = j.piece_id
 			join runs r on r.id = p.run_id
-				and (r.max_attempts is null or p.kind = 'plan' or r.max_attempts > (select count(*) from attempts a join pieces g on g.id = a.piece_id where g.run_id = r.id and g.kind = 'goal'))
+				and (r.max_attempts is null or p.kind = 'plan' or r.max_attempts > (select count(*) from attempts a join pieces g on g.id = a.piece_id where g.run_id = r.id and g.kind <> 'plan'))
 				and (r.status = 'active' or (p.kind = 'plan' and r.status <> 'cancelled'))
 			join projects w on w.id = r.project_id
 			left join attempts maker on maker.id = case j.duty

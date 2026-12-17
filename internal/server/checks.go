@@ -18,7 +18,7 @@ func (c *call) testsToCheck(ctx context.Context) ([]TestCase, error) {
 	if c.a.Key == m.AuditTests {
 		attempt = c.p.AuditAttempt
 	}
-	rows, err := c.tx.Query(ctx, "select id, kind, requirement, body from tests where attempt_id = $1 and fair is null and valid is not false order by id", attempt)
+	rows, err := c.tx.Query(ctx, "select id, kind, requirement, body, already_passes from tests where attempt_id = $1 and fair is null and valid is not false order by id", attempt)
 	if err != nil {
 		return nil, err
 	}

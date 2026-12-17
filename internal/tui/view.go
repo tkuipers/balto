@@ -400,7 +400,11 @@ func (x *Model) drawQueue(c *canvas, r rect) {
 		if r.w >= 64 {
 			side = 24
 			c.text(end-side, y, 8, j.Project, muted)
-			c.text(end-side+9, y, 8, map[string]string{"paused": "paused", "at its limit": "at limit", "tries again soon": "retries", "resting": "resting", "no worker can do it": "nobody"}[j.Why], faint)
+			why := map[string]string{"paused": "paused", "at its limit": "at limit", "tries again soon": "retries", "resting": "resting", "no worker can do it": "nobody"}[j.Why]
+			if strings.HasPrefix(j.Why, "after ") {
+				why = j.Why
+			}
+			c.text(end-side+9, y, 8, why, faint)
 		} else {
 			side = 8
 		}
@@ -728,7 +732,7 @@ var stages = []string{"spec", "plan", "build", "tests", "break", "audit", "write
 // stage is how many stages are behind a piece.
 func stage(s m.State) int {
 	switch s {
-	case m.Designing:
+	case m.Designing, m.Waiting:
 		return 1
 	case m.Building:
 		return 2
@@ -796,7 +800,11 @@ func (x *Model) drawPiece(c *canvas) {
 	case m.Stuck:
 		state = run{"stuck", warn}
 	}
-	header(c, []run{{p.Project, text}, {" › ", faint}, {p.Spec.Title, strong}}, []run{{fmt.Sprintf("piece %d   ", p.ID), muted}, state})
+	title := []run{{p.Project, text}, {" › ", faint}}
+	if p.Parent != nil {
+		title = append(title, run{fmt.Sprintf("piece %d", *p.Parent), muted}, run{" › ", faint})
+	}
+	header(c, append(title, run{p.Spec.Title, strong}), []run{{fmt.Sprintf("piece %d   ", p.ID), muted}, state})
 	track(c, 2, 2, p)
 
 	sided := c.w >= 112
@@ -819,8 +827,9 @@ func (x *Model) drawPiece(c *canvas) {
 	if !sided {
 		room = min(room, max(3, c.h-19))
 	}
-	x.req = max(0, min(x.req, len(p.Proof)-1))
-	from := max(0, min(x.req-room/2, len(p.Proof)-room))
+	x.req = max(0, min(x.req, len(p.Proof)+len(p.Pieces)-1))
+	at := min(x.req, len(p.Proof)-1)
+	from := max(0, min(at-room/2, len(p.Proof)-room))
 	for i := from; i < from+room; i++ {
 		r, y := p.Proof[i], 6+i-from
 		st := text
@@ -859,7 +868,7 @@ func (x *Model) drawPiece(c *canvas) {
 	y := 6 + room + 1
 	bottom := c.h - 2
 	if len(p.Proof) > 0 {
-		r := p.Proof[x.req]
+		r := p.Proof[at]
 		if sided {
 			x.drawRequirement(c, rect{c.w - sideW - 2, 4, sideW, y - 5}, r)
 		} else {
@@ -873,6 +882,35 @@ func (x *Model) drawPiece(c *canvas) {
 		}
 	}
 	full := c.w - 4
+	if len(p.Pieces) > 0 && y+2 < bottom {
+		c.heading(2, y, full, "Its pieces", p.SplitReason)
+		state := map[int64]m.State{}
+		for _, q := range p.Pieces {
+			state[q.Piece] = q.State
+		}
+		shown := min(len(p.Pieces), max(1, bottom-y-4))
+		from := max(0, min(x.req-len(p.Proof)-shown+1, len(p.Pieces)-shown)) // keeps the selected one in view
+		for i, q := range p.Pieces[from : from+shown] {
+			at := y + 1 + i
+			st := text
+			if len(p.Proof)+from+i == x.req {
+				c.fill(rect{2, at, full, 1}, bgSelect)
+				st = strong
+			}
+			var waits []string
+			for _, a := range q.After {
+				if state[a] != m.Accepted {
+					waits = append(waits, fmt.Sprint(a))
+				}
+			}
+			right := []run{{strings.ReplaceAll(string(q.State), "_", " "), muted}}
+			if len(waits) > 0 {
+				right = append([]run{{"after " + strings.Join(waits, ", ") + "  ", faint}}, right...)
+			}
+			c.row(3, at, full-2, row{left: []run{{fmt.Sprintf("%-6d", q.Piece), faint}, {q.Title, st}}, right: right})
+		}
+		y += shown + 2
+	}
 	if n := len(p.Working); y+2 < bottom {
 		c.heading(2, y, full, "Working now", "")
 		if n == 0 {
@@ -965,6 +1003,7 @@ var events = map[m.Kind]string{
 	m.DescSubmitted: "the description was written", m.DescApproved: "the description is right", m.DescRejected: "the description was sent back",
 	m.LandingPassed: "it landed", m.LandingFailed: "the last check before landing failed", m.JobFailed: "an agent ended without an answer", m.JobLost: "a worker was lost; the job goes to another",
 	m.RunCancelled: "it was cancelled", m.Retried: "you let it try again", m.SpecChanged: "the spec changed",
+	m.PiecesAccepted: "all of its pieces landed, so it is planned again", m.Unblocked: "what it waits for has landed", m.NotWanted: "its parent no longer needs it",
 }
 
 func (x *Model) drawRead(c *canvas) {

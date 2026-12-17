@@ -1,6 +1,6 @@
 # Splitting work into pieces
 
-Status: planned 2026-12-17. This is task 4 of [stage-1b.md](stage-1b.md), brought up to date now that real code is built and landed, with the smallest useful part of tasks 5 and 6: the order between the pieces of one split.
+Status: built 2026-12-17, and tried only with scripted agents so far. This is task 4 of [stage-1b.md](stage-1b.md), brought up to date now that real code is built and landed, with the smallest useful part of tasks 5 and 6: the order between the pieces of one split.
 
 ## What you get
 

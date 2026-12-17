@@ -40,6 +40,7 @@ const (
 	DoHang     = "hang"     // never end
 	DoOutage   = "outage"
 	DoCrash    = "crash" // take the whole worker down
+	DoSplit    = "split" // design: split the piece, one piece for each requirement that can be tested
 )
 
 // LoadFake reads the rules from a file. An empty path means an agent that never goes wrong.
@@ -55,7 +56,7 @@ func LoadFake(path string) (*Fake, error) {
 	if err := json.Unmarshal(b, f); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	known := []string{DoBad, DoUnfair, DoFlaky, DoMismatch, DoSilent, DoHang, DoOutage, DoCrash}
+	known := []string{DoBad, DoUnfair, DoFlaky, DoMismatch, DoSilent, DoHang, DoOutage, DoCrash, DoSplit}
 	for _, r := range f.Rules {
 		if !slices.Contains(known, r.Do) {
 			return nil, fmt.Errorf("%s: a rule cannot do %q; use one of %q", path, r.Do, known)
@@ -187,6 +188,9 @@ func Work(j server.Job, do string, call Call, wait func() error) error {
 
 	switch j.Duty {
 	case m.Design:
+		if do == DoSplit && !v.Finishing && len(tested) >= 2 {
+			return must(nil, "submit_split", split(v.Spec, tested))
+		}
 		p := server.Plan{Interface: "a table from input to output", Approach: "list every case", Constraints: "none"}
 		if bad {
 			p.Approach = "BAD"
@@ -194,7 +198,7 @@ func Work(j server.Job, do string, call Call, wait func() error) error {
 		return must(nil, "submit_plan", p)
 
 	case m.PlanReview:
-		return must(nil, "submit_plan_review", verdict(bad || v.Plan.Approach == "BAD", "the approach does not meet the spec"))
+		return must(nil, "submit_plan_review", verdict(bad || v.Plan != nil && v.Plan.Approach == "BAD", "the approach does not meet the spec"))
 
 	case m.Tests:
 		var examples, hidden []object
@@ -340,6 +344,24 @@ func Work(j server.Job, do string, call Call, wait func() error) error {
 		return must(nil, "submit_verdict", verdict(bad || v.Description.Body == "BAD", "a claim does not match the solution"))
 	}
 	return fmt.Errorf("the fake agent does not know the duty %q", j.Duty)
+}
+
+// split makes one piece for each requirement that can be tested. The last waits for the first.
+func split(spec server.Spec, tested []server.Requirement) server.Split {
+	s := server.Split{Reason: "each requirement can be built alone", Finish: "put the pieces together"}
+	for _, r := range spec.Requirements {
+		c := server.Cover{Requirement: r.Number, Finish: true}
+		if i := slices.IndexFunc(tested, func(t server.Requirement) bool { return t.Number == r.Number }); i >= 0 {
+			c.Pieces = []int{i + 1}
+			p := server.SplitPiece{Title: fmt.Sprintf("%s, part %d", spec.Title, i+1), Requirements: []server.Requirement{{Text: r.Text}}}
+			if i > 0 && i == len(tested)-1 {
+				p.After = []int{1}
+			}
+			s.Pieces = append(s.Pieces, p)
+		}
+		s.Cover = append(s.Cover, c)
+	}
+	return s
 }
 
 func verdict(fail bool, reason string) server.Verdict {

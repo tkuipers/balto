@@ -36,6 +36,9 @@ type Piece struct {
 	WrongAttempt, ResultID *int64
 	DescID, AuditAttempt   *int64
 	PinnedSpec, ChangesID  *int64 // a conversation's: the version being read, and the list of changes
+	Parent                 *int64 // the piece it was split from, if any
+	Depth                  int    // how many splits it is below the goal
+	Finishing              bool   // it was split, and is being finished on top of its pieces
 }
 
 // Lock locks a piece for a change and loads it. whole also locks its project
@@ -62,11 +65,17 @@ func Lock(ctx context.Context, tx pgx.Tx, id int64, whole bool) (*Piece, error) 
 	}
 	s := &p.Snap
 	if err := tx.QueryRow(ctx, `select kind, state, left_state, guidance, failed, lost, plan_id, plan_ok, tests_attempt, tests_ok,
-			wrong_attempt, result_id, audit_attempt, audit_ok, judges_ok, description_id, replied, signed, pinned_spec, changes_id, base, stub, unread
+			wrong_attempt, result_id, audit_attempt, audit_ok, judges_ok, description_id, replied, signed, pinned_spec, changes_id, base, stub, unread,
+			parent_id, depth
 		from pieces where id = $1 for no key update`, id).
 		Scan(&p.Kind, &s.State, &s.Left, &p.Guidance, &s.Failed, &s.Lost, &p.PlanID, &s.Have.PlanOK, &p.TestsAttempt, &s.Have.TestsOK,
 			&p.WrongAttempt, &p.ResultID, &p.AuditAttempt, &s.Have.AuditOK, &s.Have.JudgesOK, &p.DescID,
-			&s.Have.Replied, &s.Have.Signed, &p.PinnedSpec, &p.ChangesID, &p.Base, &p.Stub, &s.Unread); err != nil {
+			&s.Have.Replied, &s.Have.Signed, &p.PinnedSpec, &p.ChangesID, &p.Base, &p.Stub, &s.Unread,
+			&p.Parent, &p.Depth); err != nil {
+		return nil, err
+	}
+	if err := tx.QueryRow(ctx, `select exists (select from piece_after a join pieces b on b.id = a.after_id where a.piece_id = $1 and b.state <> 'accepted'),
+			exists (select from pieces where parent_id = $1 and state <> 'withdrawn')`, id).Scan(&s.Blocked, &p.Finishing); err != nil {
 		return nil, err
 	}
 	s.Have.Plan, s.Have.Tests, s.Have.Wrong = p.PlanID != nil, p.TestsAttempt != nil, p.WrongAttempt != nil
@@ -208,14 +217,51 @@ func Apply(ctx context.Context, tx pgx.Tx, p *Piece, c Change, now time.Time) er
 				p.ID, purpose, p.ResultID, p.TestsAttempt, now)
 		}
 	}
-	if a.State == m.Accepted {
-		if err == nil {
-			err = writeFacts(ctx, tx, p)
-		}
-		exec("update runs set status = 'finished', finished_at = $2 where id = $1", p.RunID, now)
-	}
 	p.Snap = a
+	if a.State == m.Accepted && err == nil {
+		if err = writeFacts(ctx, tx, p); err == nil && p.Parent != nil {
+			err = wake(ctx, tx, p, now)
+		}
+		if p.Parent == nil {
+			exec("update runs set status = 'finished', finished_at = $2 where id = $1", p.RunID, now)
+		}
+	}
 	return err
+}
+
+// wake starts what waited for a piece that has just been accepted: the pieces that
+// come after it, and its parent once all of its pieces are accepted. Accepting
+// locks the project, so no two pieces of one run are accepted at the same time.
+func wake(ctx context.Context, tx pgx.Tx, p *Piece, now time.Time) error {
+	rows, err := tx.Query(ctx, "select piece_id from piece_after where after_id = $1 order by piece_id", p.ID)
+	if err != nil {
+		return err
+	}
+	next, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return err
+	}
+	for _, id := range next {
+		q, err := Lock(ctx, tx, id, false)
+		if err != nil {
+			return err
+		}
+		if q.Snap.State != m.Designing || q.Snap.Blocked || len(q.Snap.Live) > 0 || q.Snap.Have.Plan {
+			continue
+		}
+		if err := Apply(ctx, tx, q, Change{Event: m.Event{Kind: m.Unblocked}, Reason: fmt.Sprintf("piece %d is accepted", p.ID)}, now); err != nil {
+			return err
+		}
+	}
+	var all bool
+	if err := tx.QueryRow(ctx, "select not exists (select from pieces where parent_id = $1 and state not in ('accepted', 'withdrawn'))", *p.Parent).Scan(&all); err != nil || !all {
+		return err
+	}
+	parent, err := Lock(ctx, tx, *p.Parent, false)
+	if err != nil || parent.Snap.State != m.Waiting {
+		return err
+	}
+	return Apply(ctx, tx, parent, Change{Event: m.Event{Kind: m.PiecesAccepted}, Reason: "every one of its pieces is accepted"}, now)
 }
 
 // requeue ends a job's attempt and offers the job again, later each time if delay is set.
@@ -280,6 +326,8 @@ func AcceptProblems(ctx context.Context, tx pgx.Tx, piece int64) ([]string, erro
 			join verdicts v on v.description_id = d.id and v.duty = 'check_description' and v.passed where p.id = $1)`},
 		{"an objection is open", `select exists (select from objections where piece_id = $1 and closed_by is null)`},
 		{"the run was cancelled", `select r.status = 'cancelled' from runs r join pieces p on p.run_id = r.id where p.id = $1`},
+		{"a piece of it is not accepted", `select exists (select from pieces where parent_id = $1 and state not in ('accepted', 'withdrawn'))`},
+		{"a piece that it comes after is not accepted", `select exists (select from piece_after a join pieces b on b.id = a.after_id where a.piece_id = $1 and b.state <> 'accepted')`},
 	}
 	var found []string
 	for _, c := range checks {

@@ -1,0 +1,5 @@
+{
+  "rules": [
+    { "duty": "design", "do": "split" }
+  ]
+}

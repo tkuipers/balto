@@ -385,6 +385,8 @@ func (b *Bench) piece(args json.RawMessage) (string, error) {
 		Note     string   `json:"note"`
 	}{PieceView: v, Given: b.given, Note: "The files are in your folder as described below."}
 	switch {
+	case b.job.Duty == m.Design && v.Finishing:
+		show.Note = "Your folder holds the project as it is now, with the pieces of this one in it. Add the empty functions there, if any are still missing."
 	case b.job.Duty == m.Design:
 		show.Note = "Your folder holds the project as it is now. Add the empty functions there."
 	case b.job.Duty == m.Build && len(v.Solution) > 0:
@@ -434,8 +436,10 @@ func (b *Bench) getSolution(ctx context.Context, args json.RawMessage) (string, 
 				return "", err
 			}
 		}
-		if _, err := b.git(ctx, strings.NewReader(patch), "apply", "--whitespace=nowarn"); err != nil {
-			return "", err
+		if patch != "" {
+			if _, err := b.git(ctx, strings.NewReader(patch), "apply", "--whitespace=nowarn"); err != nil {
+				return "", err
+			}
 		}
 		b.solution = true
 	}
@@ -488,7 +492,7 @@ func (b *Bench) submitResult(ctx context.Context) (string, error) {
 	}
 	if now, err := b.snapshot(ctx, false); err != nil {
 		return "", err
-	} else if now == b.found {
+	} else if now == b.found && !b.view.Finishing { // the pieces it was split into may have done it all
 		return "", no("you have not built anything yet")
 	}
 	if err := gocode.CheckPatch(patch); err != nil {
@@ -554,13 +558,15 @@ func (b *Bench) submitTests(ctx context.Context, args json.RawMessage) (string, 
 		if err != nil {
 			return "", no("%v", err)
 		}
-		for _, t := range in.Tests {
+		for i, t := range in.Tests {
 			o := r.Of(path.Dir(path.Clean("/" + t.File)[1:]), t.Test, 1)[0]
 			switch {
 			case o.Failure == "does not compile" || o.Got == "it did not finish":
 				return "", no("%s: %s\n%s", t.Test, o.Failure, o.Got)
-			case o.Failure == "" && !b.solution && !t.StaysTrue:
+			case o.Failure == "" && !b.solution && !t.StaysTrue && !b.view.Finishing:
 				return "", no("%s already passes, although the feature is not there yet, so it proves nothing. Make it fail without the feature, or set stays_true if it guards something that must not change.", t.Test)
+			case o.Failure == "" && !b.solution:
+				out[i]["already_passes"] = true // whoever checks the tests is told
 			}
 		}
 	}
@@ -673,6 +679,9 @@ func (b *Bench) whole(ctx context.Context, change string) (string, error) {
 	tree := func(patch string, reverse bool) (string, error) {
 		if _, err := index(nil, "read-tree", b.start); err != nil {
 			return "", err
+		}
+		if patch == "" { // an empty solution: its pieces did the work
+			return index(nil, "write-tree")
 		}
 		args := []string{"apply", "--cached", "--whitespace=nowarn"}
 		if reverse {

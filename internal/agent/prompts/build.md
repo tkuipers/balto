@@ -15,3 +15,4 @@ Rules:
 - Match the project: its style, its way of handling errors, its names.
 - Change existing tests only if the spec changes what they check.
 - If earlier work was sent back, find the cause. Do not work around a test.
+- If get_piece says finishing, the pieces this one was split into have landed. Build only what is left. If they already do everything, hand in no changes.

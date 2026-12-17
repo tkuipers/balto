@@ -618,10 +618,13 @@ func (x *Model) pieceKey(s string) tea.Cmd {
 	}
 	switch s {
 	case "up", "k":
-		move(&x.req, -1, len(p.Proof))
+		move(&x.req, -1, len(p.Proof)+len(p.Pieces))
 	case "down", "j":
-		move(&x.req, 1, len(p.Proof))
+		move(&x.req, 1, len(p.Proof)+len(p.Pieces))
 	case "enter":
+		if i := x.req - len(p.Proof); i >= 0 && i < len(p.Pieces) {
+			return x.open(place{screen: pieceScreen, piece: p.Pieces[i].Piece})
+		}
 		if x.req < len(p.Proof) {
 			r := p.Proof[x.req]
 			rows := append(wrapped(r.Text, max(x.w-6, 20), text), row{})

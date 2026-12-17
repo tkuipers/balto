@@ -634,6 +634,9 @@ func (s *Server) applyChanges(ctx context.Context, tx pgx.Tx, p *engine.Piece, s
 			if err := engine.Apply(ctx, tx, g, engine.Change{Event: m.Event{Kind: m.RunCancelled}, Reason: "everything it was for was removed"}, s.now()); err != nil {
 				return adds, err
 			}
+			if err := s.withdrawBelow(ctx, tx, id, m.RunCancelled, "everything it was for was removed"); err != nil {
+				return adds, err
+			}
 			if _, err := tx.Exec(ctx, "update runs set status = 'cancelled' where id = $1", g.RunID); err != nil {
 				return adds, err
 			}
@@ -651,6 +654,10 @@ func (s *Server) applyChanges(ctx context.Context, tx pgx.Tx, p *engine.Piece, s
 			return adds, err
 		}
 		if err := engine.Apply(ctx, tx, g, engine.Change{Event: m.Event{Kind: m.SpecChanged}, Reason: "the user changed what is wanted"}, s.now()); err != nil {
+			return adds, err
+		}
+		// What has landed stays, and the goal is planned again from the code as it is.
+		if err := s.withdrawBelow(ctx, tx, id, m.NotWanted, "the spec of the goal changed"); err != nil {
 			return adds, err
 		}
 		if err := s.say(ctx, tx, p.ID, "balto", fmt.Sprintf("Run %d now works to the new spec.", g.RunID)); err != nil {
@@ -1005,7 +1012,9 @@ func (s *Server) Needs(ctx context.Context) (needs []Need, err error) {
 	err = s.db.Tx(ctx, "needs", func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `select j.name, p.id,
 				case p.state when 'ready' then 'the spec is ready for your sign-off' when 'talking' then 'the planner is waiting for your reply'
-					else 'stuck: ' || t.reason end,
+					else 'stuck: ' || t.reason || coalesce('; ' || (select case when count(*) = 1 then 'piece ' else 'pieces ' end || string_agg(id::text, ', ' order by id)
+						|| case when count(*) = 1 then ' waits' else ' wait' end || ' for it' from (select p.parent_id id where p.parent_id is not null
+							union select piece_id from piece_after where after_id = p.id) x having count(*) > 0), '') end,
 				case when p.state = 'stuck' then 'balto piece ' || p.id || ', then balto piece retry ' || p.id else 'balto plan ' || j.name end,
 				t.at, case p.state when 'ready' then 'signoff' when 'talking' then 'reply' else 'stuck' end, r.id
 			from pieces p join runs r on r.id = p.run_id join projects j on j.id = r.project_id
@@ -1069,7 +1078,7 @@ func (s *Server) waiting(ctx context.Context, tx pgx.Tx, needs *[]Need) error {
 	*needs = append(*needs, blocked...)
 	rows, err = tx.Query(ctx, `select w.name, 0::bigint, 'run ' || r.id || ' has used its ' || r.max_attempts || ' agent runs', 'balto run allow ' || r.id || ' 20', r.created_at, 'limit', r.id
 		from runs r join projects w on w.id = r.project_id where r.status = 'active'
-		and r.max_attempts <= (select count(*) from attempts a join pieces g on g.id = a.piece_id where g.run_id = r.id and g.kind = 'goal') order by r.id`)
+		and r.max_attempts <= (select count(*) from attempts a join pieces g on g.id = a.piece_id where g.run_id = r.id and g.kind <> 'plan') order by r.id`)
 	if err != nil {
 		return err
 	}

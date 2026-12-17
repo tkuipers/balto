@@ -137,6 +137,13 @@ func TestTransitions(t *testing.T) {
 		{"cancelled", at(Building), Event{Kind: RunCancelled}, Withdrawn, nil, 3, ""},
 		{"cancelled while stuck", at(Stuck), Event{Kind: RunCancelled}, Withdrawn, nil, 0, ""},
 		{"retried", at(Stuck), Event{Kind: Retried}, Building, []JobKey{key(Tests), key(WrongAnswers), key(Build)}, 0, ""},
+
+		{"split approved", reviewing(), Event{Kind: PlanApproved, Split: true}, Waiting, nil, 0, ""},
+		{"every piece accepted", at(Waiting), Event{Kind: PiecesAccepted}, Designing, []JobKey{key(Design)}, 0, ""},
+		{"created after another", Snapshot{Blocked: true}, Event{Kind: Created}, Designing, nil, 0, ""},
+		{"what it comes after is accepted", Snapshot{State: Designing}, Event{Kind: Unblocked}, Designing, []JobKey{key(Design)}, 0, ""},
+		{"no longer wanted", at(Waiting), Event{Kind: NotWanted}, Withdrawn, nil, 0, ""},
+		{"no longer wanted while building", at(Building), Event{Kind: NotWanted}, Withdrawn, nil, 3, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -195,8 +202,10 @@ func TestEveryPair(t *testing.T) {
 		{"checking changes", but(at(Analysing), func(s *Snapshot) { s.Have.Changes = true }), key(CheckChanges), []Kind{ChangesApproved, ChangesRejected, JobFailed, JobLost, RunCancelled}},
 		{"handed off", at(HandedOff), key(Plan), nil},
 		{"stuck conversation", Snapshot{State: Stuck, Left: Analysing}, key(Plan), with(talk, Retried)},
-		{"designing", at(Designing), key(Design), []Kind{PlanSubmitted, JobFailed, JobLost, RunCancelled, SpecChanged}},
-		{"reviewing", reviewing(), key(PlanReview), []Kind{PlanApproved, PlanRejected, JobFailed, JobLost, RunCancelled, SpecChanged}},
+		{"designing", at(Designing), key(Design), []Kind{PlanSubmitted, JobFailed, JobLost, RunCancelled, SpecChanged, Unblocked}},
+		{"reviewing", reviewing(), key(PlanReview), []Kind{PlanApproved, PlanRejected, JobFailed, JobLost, RunCancelled, SpecChanged, Unblocked}},
+		{"waiting for another piece", but(at(Designing), func(s *Snapshot) { s.Blocked = true }), key(Design), []Kind{RunCancelled, SpecChanged}},
+		{"waiting for its pieces", at(Waiting), key(Design), []Kind{PiecesAccepted, RunCancelled, SpecChanged}},
 		{"checking tests", but(at(Building), func(s *Snapshot) { s.Have.Tests = true }), key(CheckTests), []Kind{TestsFair, TestsUnfair, WrongSubmitted, ResultSubmitted, JobFailed, JobLost, RunCancelled, SpecChanged}},
 		{"breaking", at(Breaking), key(WrongAnswers), []Kind{WrongSubmitted, TestsBad, BreaksCaught, BreaksBad, JobFailed, JobLost, RunCancelled, SpecChanged}},
 		{"arbitration", at(Arbitration), key(Ruling), []Kind{RuledImpl, RuledTest, JobFailed, JobLost, RunCancelled, SpecChanged}},
@@ -215,7 +224,11 @@ func TestEveryPair(t *testing.T) {
 	for _, p := range positions {
 		for _, k := range Kinds {
 			_, err := Next(p.s, Event{Kind: k, Job: p.job})
-			if want := slices.Contains(p.ok, k); want != (err == nil) {
+			want := slices.Contains(p.ok, k)
+			if k == NotWanted {
+				want = slices.Contains(p.ok, RunCancelled)
+			}
+			if want != (err == nil) {
 				t.Errorf("%s in %s: allowed=%v, want %v", k, p.name, err == nil, want)
 			}
 		}
@@ -262,7 +275,7 @@ func TestThirdLostWorkerCounts(t *testing.T) {
 func possible(s Snapshot) []Event {
 	ev := []Event{}
 	for _, k := range Kinds {
-		if k == RunCancelled || k == Retried || k == SpecChanged || k == Opened {
+		if k == RunCancelled || k == NotWanted || k == Retried || k == SpecChanged || k == Opened || k == Unblocked {
 			continue
 		}
 		for _, j := range append(slices.Clone(s.Live), JobKey{}) {

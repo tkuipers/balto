@@ -29,7 +29,7 @@ var toolsFor = map[m.Duty][]string{
 	m.CheckSpec:        {"get_piece", "submit_spec_check"},
 	m.Analyse:          {"get_piece", "get_project", "submit_changes"},
 	m.CheckChanges:     {"get_piece", "submit_change_check"},
-	m.Design:           {"get_piece", "submit_plan"},
+	m.Design:           {"get_piece", "submit_plan", "submit_split"},
 	m.PlanReview:       {"get_piece", "submit_plan_review"},
 	m.Tests:            {"get_piece", "submit_tests"},
 	m.CheckTests:       {"get_piece", "submit_test_check"},
@@ -43,7 +43,7 @@ var toolsFor = map[m.Duty][]string{
 }
 
 // later lists the tools of the design that do not exist yet.
-var later = []string{"search_accepted", "get_accepted", "report_accepted", "dispute", "submit_split",
+var later = []string{"search_accepted", "get_accepted", "report_accepted", "dispute",
 	"request_cleanup", "pass_review", "submit_fake", "need_piece", "run_in_sandbox"}
 
 // Word limits (starting values).
@@ -172,6 +172,8 @@ func (c *call) run(ctx context.Context, tool string, args json.RawMessage) (any,
 		return c.runExamples(ctx, args)
 	case "submit_plan":
 		return c.submitPlan(ctx, args)
+	case "submit_split":
+		return c.submitSplit(ctx, args)
 	case "submit_plan_review":
 		return c.submitVerdict(ctx, args)
 	case "submit_tests":
@@ -228,6 +230,7 @@ type TestCase struct {
 	Kind        string          `json:"kind,omitempty"`
 	Requirement int             `json:"requirement"`
 	Body        json.RawMessage `json:"body"`
+	Passes      bool            `json:"already_passes,omitempty"` // before anything is built for this piece
 }
 
 // OwnTest is one of an auditor's own tests, and how it went.
@@ -267,6 +270,12 @@ type PieceView struct {
 	Description *Description    `json:"description,omitempty"`
 	Failures    []string        `json:"earlier_failures,omitempty"`
 	Stub        string          `json:"empty_functions,omitempty"` // for code: the plan's patch
+
+	// For a piece that is split, or part of a split.
+	Finishing bool        `json:"finishing,omitempty"` // it is being finished on top of its pieces, which have landed
+	Split     *Split      `json:"split,omitempty"`     // the split to review, or the one it is being finished after
+	Pieces    []PieceInfo `json:"pieces,omitempty"`    // its own pieces
+	After     []PieceInfo `json:"after,omitempty"`     // the pieces it comes after, which are accepted
 
 	// For a conversation.
 	Version  int         `json:"spec_version,omitempty"`
@@ -310,9 +319,27 @@ func (c *call) getPiece(ctx context.Context) (v PieceView, err error) {
 	case m.Design, m.Tests, m.Build:
 		v.Guidance = c.p.Guidance
 	}
+	v.Finishing = c.p.Finishing
+	if v.After, err = pieceInfo(ctx, c.tx, "p.id in (select after_id from piece_after where piece_id = $1)", c.p.ID); err != nil {
+		return
+	}
+	if (duty == m.Design || duty == m.PlanReview) && c.p.Finishing {
+		if v.Split, err = lastSplit(ctx, c.tx, c.p.ID); err != nil {
+			return
+		}
+		if v.Pieces, err = pieceInfo(ctx, c.tx, "p.parent_id = $1 and p.state <> 'withdrawn'", c.p.ID); err != nil {
+			return
+		}
+	}
 	switch duty {
 	case m.PlanReview:
 		v.Plan = &plan
+		var sp *Split
+		if sp, err = planSplit(ctx, c.tx, c.p.PlanID); err != nil {
+			return
+		} else if sp != nil {
+			v.Plan, v.Split = nil, sp
+		}
 	case m.Tests, m.WrongAnswers, m.Audit:
 		v.Interface = plan.Interface
 		if duty == m.WrongAnswers && c.p.ResultID != nil { // a late breaker works on the solution
@@ -331,7 +358,7 @@ func (c *call) getPiece(ctx context.Context) (v PieceView, err error) {
 			return
 		}
 		var rows pgx.Rows
-		if rows, err = c.tx.Query(ctx, "select id, kind, requirement, body from tests where piece_id = $1 and questioned order by id", c.p.ID); err != nil {
+		if rows, err = c.tx.Query(ctx, "select id, kind, requirement, body, already_passes from tests where piece_id = $1 and questioned order by id", c.p.ID); err != nil {
 			return
 		}
 		if v.Tests, err = pgx.CollectRows(rows, pgx.RowToStructByPos[TestCase]); err != nil {
@@ -389,7 +416,7 @@ func (c *call) getPiece(ctx context.Context) (v PieceView, err error) {
 
 // examples returns QA's example tests, including those of a QA job that has not finished yet.
 func (c *call) examples(ctx context.Context) ([]TestCase, error) {
-	rows, err := c.tx.Query(ctx, `select t.id, t.kind, t.requirement, t.body from tests t join pieces p on p.id = t.piece_id
+	rows, err := c.tx.Query(ctx, `select t.id, t.kind, t.requirement, t.body, t.already_passes from tests t join pieces p on p.id = t.piece_id
 		where p.id = $1 and t.kind = 'example' and t.fair is not false and t.attempt_id = coalesce(p.tests_attempt,
 			(select id from attempts where piece_id = p.id and duty = 'tests' and ended_at is null)) order by t.id`, c.p.ID)
 	if err != nil {
@@ -415,7 +442,7 @@ func (c *call) getSolution(ctx context.Context) (v SolutionView, err error) {
 		c.p.PlanID, c.p.ResultID).Scan(&v.Plan.Interface, &v.Plan.Approach, &v.Plan.Constraints, &v.Solution); err != nil {
 		return
 	}
-	rows, err := c.tx.Query(ctx, "select id, kind, requirement, body from ("+engine.ActiveTests+") t order by id", c.p.ID)
+	rows, err := c.tx.Query(ctx, "select id, kind, requirement, body, already_passes from ("+engine.ActiveTests+") t order by id", c.p.ID)
 	if err != nil {
 		return
 	}
@@ -604,8 +631,8 @@ func (c *call) submitTests(ctx context.Context, args json.RawMessage) (any, erro
 			result = c.p.ResultID
 		}
 		var id int64
-		if err := c.tx.QueryRow(ctx, "insert into tests (piece_id, attempt_id, kind, requirement, body, result_id) values ($1, $2, $3, $4, $5, $6) returning id",
-			c.p.ID, c.a.ID, t.Kind, t.Requirement, t.Body, result).Scan(&id); err != nil {
+		if err := c.tx.QueryRow(ctx, "insert into tests (piece_id, attempt_id, kind, requirement, body, result_id, already_passes) values ($1, $2, $3, $4, $5, $6, $7) returning id",
+			c.p.ID, c.a.ID, t.Kind, t.Requirement, t.Body, result, t.Passes).Scan(&id); err != nil {
 			return nil, err
 		}
 		added = append(added, id)
@@ -834,6 +861,18 @@ func (c *call) submitVerdict(ctx context.Context, args json.RawMessage) (any, er
 			return none{}, c.apply(ctx, m.AuditSubmitted, 0, "")
 		}
 		return none{}, c.endAudit(ctx, c.a.ID)
+	}
+	if in.Pass && duty == m.PlanReview {
+		sp, err := planSplit(ctx, c.tx, c.p.PlanID)
+		if err != nil {
+			return nil, err
+		}
+		if sp != nil {
+			if err := c.makePieces(ctx, sp); err != nil {
+				return nil, err
+			}
+			return none{}, engine.Apply(ctx, c.tx, c.p, engine.Change{Event: m.Event{Kind: m.PlanApproved, Split: true}, Attempt: c.a.ID, Reason: in.Reason}, c.s.now())
+		}
 	}
 	if in.Pass {
 		return none{}, c.apply(ctx, yes, 0, in.Reason)

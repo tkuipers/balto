@@ -15,3 +15,4 @@ Rules:
 - A test that guards something that already works passes before the feature exists. Say so with stays_true.
 - Tests must give the same result every time: no real clock, no random values, no order that is not guaranteed, no internet. They must work while others run beside them.
 - Follow how the project writes tests, and use its helpers.
+- If get_piece says finishing, the pieces this piece was split into have already landed, so your tests may pass before anything more is built. That is allowed here, but each test must still check its requirement through the interface.

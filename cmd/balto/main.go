@@ -49,6 +49,7 @@ const usage = `Usage:
   balto run allow RUN N                     let a run have N more agent runs
   balto usage [--json]                      what the agents have used
   balto status [--json]
+  balto tree RUN [--json]                   every piece of a run, and its state
   balto piece ID [--json]                   one piece and everything that happened to it
   balto piece retry ID [GUIDANCE]           let a stuck piece try again
 
@@ -129,6 +130,8 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return status(ctx, args, out)
 	case "piece":
 		return piece(ctx, args, out)
+	case "tree":
+		return tree(ctx, args, out)
 	case "help", "-h", "--help":
 		fmt.Fprint(out, usage)
 		return nil
@@ -312,6 +315,43 @@ func status(ctx context.Context, args []string, out io.Writer) error {
 	return nil
 }
 
+func ids(of []int64) string {
+	s := make([]string, len(of))
+	for i, id := range of {
+		s[i] = fmt.Sprint(id)
+	}
+	return strings.Join(s, ", ")
+}
+
+func afterText(after []int64) string {
+	if len(after) == 0 {
+		return ""
+	}
+	return "  (after " + ids(after) + ")"
+}
+
+func tree(ctx context.Context, args []string, out io.Writer) error {
+	args, asJSON := wantJSON(args)
+	if len(args) != 1 {
+		return errUsage
+	}
+	run, err := strconv.ParseInt(args[0], 10, 64)
+	if err != nil {
+		return errUsage
+	}
+	var t server.TreeReply
+	if err := op(ctx, "/op/tree", server.RunRequest{Run: run}, &t); err != nil {
+		return err
+	}
+	if asJSON {
+		return printJSON(out, t.Pieces)
+	}
+	for _, p := range t.Pieces {
+		fmt.Fprintf(out, "%spiece %d  %s  %s%s\n", strings.Repeat("  ", p.Depth), p.Piece, p.State, clean(p.Title), afterText(p.After))
+	}
+	return nil
+}
+
 func piece(ctx context.Context, args []string, out io.Writer) error {
 	if len(args) >= 2 && args[0] == "retry" {
 		id, err := strconv.ParseInt(args[1], 10, 64)
@@ -335,7 +375,20 @@ func piece(ctx context.Context, args []string, out io.Writer) error {
 	if asJSON {
 		return printJSON(out, d)
 	}
-	fmt.Fprintf(out, "piece %d: %s\n%s (run %d, %s)\n\n", d.ID, clean(d.Spec.Title), d.State, d.Run, d.RunStatus)
+	fmt.Fprintf(out, "piece %d: %s\n%s (run %d, %s)\n", d.ID, clean(d.Spec.Title), d.State, d.Run, d.RunStatus)
+	if d.Parent != nil {
+		fmt.Fprintf(out, "part of piece %d\n", *d.Parent)
+	}
+	if len(d.After) > 0 {
+		fmt.Fprintf(out, "after %s\n", ids(d.After))
+	}
+	if d.SplitReason != "" {
+		fmt.Fprintf(out, "split, because %s\n", clean(d.SplitReason))
+	}
+	for _, p := range d.Pieces {
+		fmt.Fprintf(out, "  piece %d  %s  %s%s\n", p.Piece, p.State, clean(p.Title), afterText(p.After))
+	}
+	fmt.Fprintln(out)
 	for _, r := range d.Spec.Requirements {
 		how := ""
 		if d.Facts != nil {
