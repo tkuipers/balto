@@ -32,7 +32,7 @@ export BALTO_WORKER_TOKEN=$(./balto worker add laptop)
 
 The planner reads the newest commit on `main`, not uncommitted changes. Finished work lands straight on `main` of that folder. Every screen has a plain command too: `./balto help`.
 
-`./balto usage` shows what it used of your plan. Balto stops taking work at 70%; `keep_for_me_percent` in the worker's file changes that.
+`./balto project budget NAME 30` stops a project before it has spent $30 at API prices. `./balto usage` shows what it used, and how much of your plan. Balto stops taking work at 70%; `keep_for_me_percent` in the worker's file changes that.
 
 Claude Code runs with all of its own tools off. Its transcripts are kept for 90 days in `~/.local/share/balto/claude/transcripts`.
 

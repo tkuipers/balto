@@ -33,8 +33,9 @@ const usage = `Usage:
   balto worker revoke NAME                  cancel a worker's token
   balto worker --config FILE                run a worker
   balto project create NAME                 for toy work
-  balto project create NAME --repo PATH [--trunk main]
+  balto project create NAME --repo PATH [--trunk main] [--budget DOLLARS]
                                             for a Go repository
+  balto project budget NAME DOLLARS         the most it may spend, at API prices; 0 for no limit
   balto plan PROJECT                        talk to the planner; leave and come back any time
   balto plan PROJECT --say TEXT             say one thing, and wait for the answer
   balto plan PROJECT --spec [--json]        the spec as it stands
@@ -163,6 +164,13 @@ func readJSON(path string, v any) error {
 }
 
 func project(ctx context.Context, args []string) error {
+	if len(args) == 3 && args[0] == "budget" {
+		usd, err := strconv.ParseFloat(strings.TrimPrefix(args[2], "$"), 64)
+		if err != nil {
+			return errUsage
+		}
+		return op(ctx, "/op/project/budget", server.ProjectRequest{Name: args[1], Budget: usd}, &server.Empty{})
+	}
 	if len(args) < 2 || args[0] != "create" {
 		return errUsage
 	}
@@ -171,6 +179,7 @@ func project(ctx context.Context, args []string) error {
 	f.SetOutput(io.Discard)
 	f.StringVar(&q.Repo, "repo", "", "")
 	f.StringVar(&q.Trunk, "trunk", "main", "")
+	f.Float64Var(&q.Budget, "budget", 0, "")
 	if f.Parse(args[2:]) != nil || f.NArg() > 0 || strings.HasPrefix(q.Name, "-") {
 		return errUsage
 	}
@@ -196,6 +205,9 @@ func usageCommand(ctx context.Context, args []string, out io.Writer) error {
 	}
 	if asJSON {
 		return printJSON(out, u)
+	}
+	for _, b := range u.Budgets {
+		fmt.Fprintf(out, "%s: $%.2f of its $%.2f budget\n", clean(b.Project), b.Spent, b.Budget)
 	}
 	for _, l := range u.Limits {
 		names := []string{}

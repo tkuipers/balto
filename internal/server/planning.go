@@ -1004,7 +1004,7 @@ type Need struct {
 	What    string    `json:"what"`
 	Do      string    `json:"do"`
 	Since   time.Time `json:"since"`
-	Kind    string    `json:"kind"` // reply, signoff, stuck, landing, limit or blocked; or wait, if it goes on by itself
+	Kind    string    `json:"kind"` // reply, signoff, stuck, landing, limit, budget or blocked; or wait, if it goes on by itself
 	Run     int64     `json:"run,omitempty"`
 }
 
@@ -1083,6 +1083,18 @@ func (s *Server) waiting(ctx context.Context, tx pgx.Tx, needs *[]Need) error {
 		return err
 	}
 	over, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Need])
+	if err != nil {
+		return err
+	}
 	*needs = append(*needs, over...)
+	rows, err = tx.Query(ctx, `select w.name, 0::bigint, 'its budget is used up: ' || to_char(project_spent(w.id), 'FM$999990.00') || ' of ' || to_char(w.budget_usd, 'FM$999990.00') || ' is spent, and the next agent could pass that',
+			'balto project budget ' || w.name || ' AMOUNT', min(j.ready_at), 'budget', 0::bigint
+		from projects w join runs r on r.project_id = w.id and r.status in ('active', 'planning') join pieces p on p.run_id = r.id join jobs j on j.piece_id = p.id and j.status = 'ready'
+		where project_room(w.id) <= 0 group by w.id order by w.id`)
+	if err != nil {
+		return err
+	}
+	spent, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Need])
+	*needs = append(*needs, spent...)
 	return err
 }

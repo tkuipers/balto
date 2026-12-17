@@ -138,6 +138,7 @@ func (s *Server) queue(ctx context.Context, tx pgx.Tx) ([]Queued, error) {
 		"select '', j.duty, p.id, w.name, "+titled+`, j.created_at,
 			case when r.status = 'paused' then 'paused'
 				when p.kind <> 'plan' and r.max_attempts <= (select count(*) from attempts a join pieces g on g.id = a.piece_id where g.run_id = r.id and g.kind <> 'plan') then 'at its limit'
+				when project_room(w.id) <= 0 then 'over budget'
 				when j.ready_at > $1 then 'tries again soon'
 				when exists (select from able v where v.kind = w.kind and v.duty in ('', j.duty) and v.paused = '') then ''
 				when exists (select from able v where v.kind = w.kind and v.duty in ('', j.duty)) then 'resting'

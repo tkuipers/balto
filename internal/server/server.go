@@ -227,6 +227,7 @@ type candidate struct {
 	Project                 int64
 	Kind                    string
 	Base                    string
+	Room                    *int // how many more agents the project's budget allows
 }
 
 // Claim gives a worker up to free jobs. It never waits for a lock, so it cannot
@@ -249,7 +250,7 @@ func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, er
 				coalesce((select array_agg(distinct a.family) from attempts a where a.piece_id = p.id
 					and (a.outcome is null or a.outcome in ('done', 'failed', 'cancelled'))), '{}'),
 				coalesce(maker.model, ''), coalesce(maker.family, ''),
-				coalesce((select model from attempts where piece_id = p.id and duty = 'build' and outcome = 'done' order by id desc limit 1), ''), w.id, w.kind, p.base
+				coalesce((select model from attempts where piece_id = p.id and duty = 'build' and outcome = 'done' order by id desc limit 1), ''), w.id, w.kind, p.base, project_room(w.id)
 			from jobs j
 			join pieces p on p.id = j.piece_id
 			join runs r on r.id = p.run_id
@@ -265,7 +266,7 @@ func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, er
 				when 'audit' then (select attempt_id from results where id = p.result_id)
 				when 'judge' then (select attempt_id from results where id = p.result_id)
 				when 'check_description' then (select attempt_id from descriptions where id = p.description_id) end
-			where j.status = 'ready' and j.ready_at <= $1
+			where j.status = 'ready' and j.ready_at <= $1 and coalesce(project_room(w.id), 1) > 0
 				and exists (select from worker_can c where c.worker_id = $2 and c.kind = w.kind and c.duty in ('', j.duty))
 			order by p.kind = 'plan' desc, -- the user is waiting
 				j.duty in ('plan_review', 'check_tests', 'ruling', 'audit', 'judge', 'check_description') desc, j.ready_at, j.id
@@ -277,9 +278,13 @@ func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, er
 		if err != nil {
 			return err
 		}
+		given := map[int64]int{}
 		for _, c := range waiting {
 			if len(got) == free {
 				break
+			}
+			if c.Room != nil && given[c.Project] >= *c.Room {
+				continue
 			}
 			need := m.Need{Duty: c.Duty, ImplFailed: c.ImplFailed, Worked: c.Worked, Avoid: c.Avoid, Builder: c.Builder,
 				Maker: m.Model{Name: c.MakerModel, Family: c.MakerFamily}}
@@ -296,6 +301,7 @@ func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, er
 			}
 			if job != nil {
 				got = append(got, *job)
+				given[c.Project]++
 			}
 		}
 		_, err = tx.Exec(ctx, "update workers set free = $2 where id = $1", worker, free-len(got))

@@ -209,6 +209,9 @@ func (s *Server) OperatorHandler() http.Handler {
 		id, err := s.AddProject(r.Context(), q)
 		return IDReply{id}, err
 	})
+	handle(mux, "/op/project/budget", func(r *http.Request, q ProjectRequest) (Empty, error) {
+		return Empty{}, s.SetBudget(r.Context(), q.Name, q.Budget)
+	})
 	handle(mux, "/op/worker/add", func(r *http.Request, q NameRequest) (TokenReply, error) {
 		t, err := s.AddWorker(r.Context(), q.Name)
 		return TokenReply{t}, err

@@ -266,6 +266,8 @@ func (x *Model) idle(why string) string {
 		return "its run is paused"
 	case "at its limit":
 		return "its run is at its limit"
+	case "over budget":
+		return "its budget is used up"
 	case "tries again soon":
 		return "it tries again soon"
 	case "no worker can do it":
@@ -400,7 +402,7 @@ func (x *Model) drawQueue(c *canvas, r rect) {
 		if r.w >= 64 {
 			side = 24
 			c.text(end-side, y, 8, j.Project, muted)
-			why := map[string]string{"paused": "paused", "at its limit": "at limit", "tries again soon": "retries", "resting": "resting", "no worker can do it": "nobody"}[j.Why]
+			why := map[string]string{"paused": "paused", "at its limit": "at limit", "over budget": "budget", "tries again soon": "retries", "resting": "resting", "no worker can do it": "nobody"}[j.Why]
 			if strings.HasPrefix(j.Why, "after ") {
 				why = j.Why
 			}
@@ -422,6 +424,8 @@ func needText(n server.Need) string {
 		return fmt.Sprintf("piece %d is stuck", n.Piece)
 	case "landing":
 		return "finished work cannot land"
+	case "budget":
+		return "its budget is used up"
 	case "limit":
 		return fmt.Sprintf("run %d used all its agents", n.Run)
 	}

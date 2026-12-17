@@ -28,9 +28,17 @@ type LimitLine struct {
 	Until  *time.Time         `json:"paused_until,omitempty"`
 }
 
+// BudgetLine is what a project has spent of its budget, in dollars at API prices.
+type BudgetLine struct {
+	Project string  `json:"project"`
+	Spent   float64 `json:"spent_usd"`
+	Budget  float64 `json:"budget_usd"`
+}
+
 type Usage struct {
-	Lines  []UsageLine `json:"lines"`
-	Limits []LimitLine `json:"limits"`
+	Budgets []BudgetLine `json:"budgets"`
+	Lines   []UsageLine  `json:"lines"`
+	Limits  []LimitLine  `json:"limits"`
 }
 
 func (s *Server) Usage(ctx context.Context) (u Usage, err error) {
@@ -47,7 +55,13 @@ func (s *Server) Usage(ctx context.Context) (u Usage, err error) {
 		if rows, err = tx.Query(ctx, "select name, usage, paused, paused_until from workers where not revoked and usage <> '{}' order by id"); err != nil {
 			return err
 		}
-		u.Limits, err = pgx.CollectRows(rows, pgx.RowToStructByPos[LimitLine])
+		if u.Limits, err = pgx.CollectRows(rows, pgx.RowToStructByPos[LimitLine]); err != nil {
+			return err
+		}
+		if rows, err = tx.Query(ctx, "select name, project_spent(id), budget_usd from projects where budget_usd is not null order by id"); err != nil {
+			return err
+		}
+		u.Budgets, err = pgx.CollectRows(rows, pgx.RowToStructByPos[BudgetLine])
 		return err
 	})
 	return

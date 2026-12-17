@@ -32,6 +32,8 @@ type ProjectRequest struct {
 	Name  string `json:"name"`
 	Repo  string `json:"repo,omitempty"`
 	Trunk string `json:"trunk,omitempty"`
+	// Budget is the most it may spend, in dollars at API prices. 0 means no limit.
+	Budget float64 `json:"budget_usd,omitempty"`
 }
 
 func (s *Server) AddProject(ctx context.Context, q ProjectRequest) (id int64, err error) {
@@ -47,9 +49,12 @@ func (s *Server) AddProject(ctx context.Context, q ProjectRequest) (id int64, er
 	if strings.TrimSpace(name) == "" {
 		return 0, refuse("bad_request", "a project needs a name")
 	}
+	if q.Budget < 0 {
+		return 0, refuse("bad_request", "a budget cannot be negative")
+	}
 	err = s.db.Tx(ctx, "create project", func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, "insert into projects (name, created_at, kind, repo, trunk) values ($1, $2, $3, $4, $5) returning id",
-			name, s.now(), work, q.Repo, q.Trunk).Scan(&id)
+		return tx.QueryRow(ctx, "insert into projects (name, created_at, kind, repo, trunk, budget_usd) values ($1, $2, $3, $4, $5, nullif($6::float8, 0)) returning id",
+			name, s.now(), work, q.Repo, q.Trunk, q.Budget).Scan(&id)
 	})
 	if err == nil && q.Repo != "" {
 		if err = s.cfg.Repos.Add(ctx, id, q.Repo, q.Trunk); err != nil {
@@ -69,6 +74,20 @@ func (s *Server) AddProject(ctx context.Context, q ProjectRequest) (id int64, er
 		err = refuse("exists", "there is already a project called %q", name)
 	}
 	return
+}
+
+// SetBudget changes what a project may spend. 0 takes the limit away.
+func (s *Server) SetBudget(ctx context.Context, project string, usd float64) error {
+	if usd < 0 {
+		return refuse("bad_request", "a budget cannot be negative")
+	}
+	return s.db.Tx(ctx, "set budget", func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, "update projects set budget_usd = nullif($2::float8, 0) where name = $1", project, usd)
+		if err == nil && tag.RowsAffected() == 0 {
+			return refuse("not_found", "there is no project called %q", project)
+		}
+		return err
+	})
 }
 
 func (s *Server) AddWorker(ctx context.Context, name string) (token string, err error) {
