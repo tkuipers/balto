@@ -11,18 +11,24 @@ Status: stage 2a. Real agents plan, build, test and audit one feature at a time 
 Needs Go 1.26, Docker, and Claude Code, logged in to your subscription. Balto keeps its own Postgres in a container called `balto-postgres`, or uses the one in `BALTO_DATABASE_URL`.
 
 ```
+docker compose up --build      # leave this running
+
+# in a second terminal
+go build ./cmd/balto && ./balto
+```
+
+That starts the server and a worker that uses your Claude login. Projects can be anywhere in your home folder; set `BALTO_PROJECTS` if they are elsewhere. Without Compose, it is the same Balto with the same data:
+
+```
 go build ./cmd/balto
 ./balto serve                                       # leave this running
 
 # in a second terminal
 export BALTO_WORKER_TOKEN=$(./balto worker add laptop)
 ./balto worker --config examples/claude-worker.json # leave this running
-
-# in a third
-./balto
 ```
 
-That opens the screen. Press `n`, name a project and its folder, and then type what you want, paste a spec, or give a file with `@path`. A planner settles what is unclear with you, and `ctrl+s` signs the spec off. The swarm does the rest, and says so at the top if it needs you. `?` shows the keys. Closing the screen stops nothing.
+`./balto` opens the screen. Press `n`, name a project and its folder, and then type what you want, paste a spec, or give a file with `@path`. A planner settles what is unclear with you, and `ctrl+s` signs the spec off. The swarm does the rest, and says so at the top if it needs you. `?` shows the keys. Closing the screen stops nothing.
 
 The planner reads the newest commit on `main`, not uncommitted changes. Finished work lands straight on `main` of that folder. Every screen has a plain command too: `./balto help`.
 
@@ -74,6 +80,7 @@ BALTO_RANDOM_SEED=123 go test -run TestRandomRuns ./internal/server   # repeat o
 | Path | What |
 |---|---|
 | `cmd/balto`, `internal/` | The code. `internal/machine` decides what happens to a piece, `internal/engine` is the only thing that stores it, `internal/tui` is the screen |
+| `compose.yaml`, `docker/` | The server and a worker in containers |
 | `examples/` | Files for trying it out |
 | `docs/design.md` | The design, to read and approve. Git keeps its history; there are no draft copies |
 | `docs/build-reference.md` | Detail for building it: tools, screens, landing rules, deployment, test cases. `design.md` wins if they disagree |

@@ -56,6 +56,15 @@ var base = sync.OnceValues(func() (string, error) {
 	return "", fmt.Errorf("no test database: %w", last)
 })
 
+// NeedsDocker skips a test where there is no Docker, as in the containers that
+// agents work in.
+func NeedsDocker(t testing.TB) {
+	t.Helper()
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("there is no docker here")
+	}
+}
+
 // URL creates an empty database and removes it when the test ends.
 func URL(t testing.TB) string {
 	t.Helper()

@@ -1,0 +1,57 @@
+# The server and a worker that uses your Claude subscription.
+#
+#   docker compose up --build       start them, and see what they log
+#   ./balto                         in another terminal: the screen
+#
+# Both run as you, with your folders at the same paths as outside. They have to:
+# the containers that tests run in are started by your own Docker, which knows only
+# the real paths. The server starts its Postgres the same way, in a container called
+# balto-postgres, so it is the same Balto as with ./balto serve. Run one or the other.
+
+name: balto
+
+x-balto: &balto
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
+  image: balto:local
+  init: true
+  network_mode: host # the server listens only on this machine
+  restart: on-failure
+  stop_grace_period: 30s
+  environment:
+    HOME: ${HOME:?}
+    XDG_DATA_HOME: ${XDG_DATA_HOME:-${HOME}/.local/share}
+    BALTO_SOCKET: ${XDG_RUNTIME_DIR:-${HOME}/.local/share}/balto/balto.sock
+
+services:
+  server:
+    <<: *balto
+    command: ["serve"]
+    volumes:
+      # Finished work lands in your projects, so it needs the folder they are in.
+      - ${BALTO_PROJECTS:-${HOME}}:${BALTO_PROJECTS:-${HOME}}
+      - ${XDG_DATA_HOME:-${HOME}/.local/share}/balto:${XDG_DATA_HOME:-${HOME}/.local/share}/balto
+      - ${XDG_RUNTIME_DIR:-${HOME}/.local/share}/balto:${XDG_RUNTIME_DIR:-${HOME}/.local/share}/balto
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /etc/localtime:/etc/localtime:ro
+    healthcheck:
+      test: ["CMD", "balto", "status"]
+      interval: 5s
+      timeout: 5s
+      start_period: 90s
+      start_interval: 1s
+
+  worker:
+    <<: *balto
+    command: ["work"]
+    depends_on:
+      server:
+        condition: service_healthy
+    volumes:
+      - ./examples/claude-worker.json:/etc/balto/worker.json:ro
+      - ${HOME}/.claude:${HOME}/.claude # your login; Claude Code renews it there
+      - ${XDG_DATA_HOME:-${HOME}/.local/share}/balto:${XDG_DATA_HOME:-${HOME}/.local/share}/balto
+      - ${XDG_RUNTIME_DIR:-${HOME}/.local/share}/balto:${XDG_RUNTIME_DIR:-${HOME}/.local/share}/balto
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /etc/localtime:/etc/localtime:ro

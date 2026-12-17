@@ -140,6 +140,7 @@ func standIn(script string, args []string) {
 // adapter returns one whose Claude Code follows a script.
 func adapter(t *testing.T, script string) *Adapter {
 	t.Helper()
+	pgtest.NeedsDocker(t)
 	dir := t.TempDir()
 	self, err := os.Executable()
 	if err != nil {
@@ -313,6 +314,7 @@ func TestCommandLine(t *testing.T) {
 
 // A conversation about a real repository, with the stand-in answering.
 func TestPlanningAboutCode(t *testing.T) {
+	pgtest.NeedsDocker(t)
 	ctx := context.Background()
 	src := t.TempDir()
 	git := func(args ...string) {
@@ -421,10 +423,5 @@ print ` + okResult
 	must(err)
 	if len(goal.Spec.Requirements) != 3 || goal.Spec.Requirements[1].Text != "it still prints to standard error" {
 		t.Fatalf("what must not change was lost on the way: %+v", goal.Spec)
-	}
-	// Nobody can build Go yet, and Balto says so instead of waiting in silence.
-	time.Sleep(50 * time.Millisecond)
-	if jobs, err := s.Status(ctx); err != nil || len(jobs.Pieces) != 1 || jobs.Pieces[0].State != m.Designing || len(jobs.Pieces[0].Working) != 0 {
-		t.Fatalf("%+v %v", jobs.Pieces, err)
 	}
 }

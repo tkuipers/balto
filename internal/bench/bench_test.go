@@ -43,6 +43,7 @@ type practice struct {
 }
 
 func newPractice(t *testing.T) *practice {
+	pgtest.NeedsDocker(t)
 	p := &practice{t, t.TempDir()}
 	p.write("go.mod", "module example.com/greet\n\ngo 1.26\n")
 	p.write("greet.go", "// Package greet says hello.\npackage greet\n\n// Hello greets somebody.\nfunc Hello(name string) string { return \"Hello, \" + name }\n")
