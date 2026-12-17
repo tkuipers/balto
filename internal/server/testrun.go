@@ -216,16 +216,28 @@ func (w *work) breaks(ctx context.Context, f *findings) error {
 			return nil
 		}
 	}
+	// All of them are tried, so that the tests can be mended in one go.
+	var missed []string
 	for _, b := range w.wrong {
 		runs, err := w.kind.Run(ctx, w.ground, b.Solution, w.bodies, 1)
 		if err != nil {
 			return err
 		}
-		if !slices.ContainsFunc(runs, func(r []kind.Outcome) bool { return failed(r).Failure != "" }) {
-			f.bad = fmt.Sprintf("every test passes although requirement %d is broken. The work with the change in it: %s", b.Requirement, b.Solution)
-			return nil
+		if slices.ContainsFunc(runs, func(r []kind.Outcome) bool { return failed(r).Failure != "" }) {
+			continue
 		}
+		if len(missed) == 0 {
+			missed = append(missed, fmt.Sprintf("every test passes although requirement %d is broken. The work with the change in it: %s", b.Requirement, b.Solution))
+			continue
+		}
+		var said struct{ Why string }
+		json.Unmarshal(b.Solution, &said)
+		missed = append(missed, fmt.Sprintf("every test passes although requirement %d is broken: %s", b.Requirement, said.Why))
 	}
+	if len(missed) > 1 {
+		missed[0] = fmt.Sprintf("The tests miss %d faults. The first: %s", len(missed), missed[0])
+	}
+	f.bad = strings.Join(missed, "\n\n")
 	return nil
 }
 
