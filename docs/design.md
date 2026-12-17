@@ -38,8 +38,8 @@ The core is a state machine fed by a weighted queue. Each piece of work moves th
 | Architect | For every piece, either splits it (child specs and the interfaces between them) or plans it. Reviews combined work as a whole | Approve results | Strong |
 | QA | Writes tests from the spec and interface | See the plan's approach or the solution | Strong |
 | Breaker | Writes deliberately wrong answers to prove the tests work, and the fakes that test the auditor | See the tests it is trying to fool, or tell the auditor anything | Strong |
-| Impl | Builds from the plan, and combines finished children | See hidden tests, edit any test or check setting, decide to split, or describe its own work for others | Cheap |
-| Auditor | Reviews plans. Audits results with its own tests, first blind and then aimed at the solution. Judges what code cannot test. Confirms challenges. Settles disputes | Edit QA's tests or the solution. See the solution or QA's tests before its blind tests are locked | Strong |
+| Impl | Builds from the plan, and combines finished children | See hidden tests, edit any test or check setting, decide to split, or describe its own work for others | Strong |
+| Auditor | Reviews plans. Checks that tests ask only for what the spec says. Audits results with its own tests, first blind and then aimed at the solution. Judges what code cannot test. Confirms challenges. Settles disputes | Edit QA's tests or the solution. See the solution or QA's tests before its blind tests are locked | Strong |
 | Technical writer | Describes an accepted-quality result for others, within a fixed word limit | Change the solution, or see impl's reasoning and past attempts | Cheap |
 
 Everything else (scheduling, leases, running tests, limits, recording links, counting words) is ordinary code, not an agent.
@@ -59,7 +59,7 @@ Everything else (scheduling, leases, running tests, limits, recording links, cou
 
 Even the last is a real check, because the checker starts clean and writes its blind tests first. But models of one family tend to share blind spots. So each result's facts say how independent its checks were, and the TUI shows it. If a better checker connects later, Tyler can ask for those results to be audited again.
 
-**Choosing models.** Where there is a choice, cheap models go where a later step catches mistakes; strong models go where a mistake would pass silently or spread. After two failed attempts, impl moves up to a stronger model. The harness records cost per accepted piece, and how often audits fail, for each model and role. Those numbers decide the assignments over time.
+**Choosing models.** Where there is a choice, strong models do the work and the checking. Cheap ones write descriptions and gather information. After two failed attempts, impl moves to a different model. The harness records cost per accepted piece, and how often audits fail, for each model and role. Those numbers decide the assignments over time.
 
 ## 5. State machine and queue
 
@@ -141,13 +141,15 @@ A run is **proposed**, **active**, **paused**, **finished** or **cancelled**. Pa
 
 ## 6. The loop for one piece
 
-1. **Design.** The architect splits the piece or plans it. An auditor reviews it: does it match the spec, is every requirement checkable, and is the interface small and clear? A split must include a table showing which child, or the combining step, meets each parent requirement. The server rejects one with gaps.
+1. **Design.** The architect plans the piece, or splits it. **One strong agent plus the checks is the default.** A split must give its reason: the piece is too large for one agent to hold, or it has already failed as one piece. An auditor reviews it: does it match the spec, is every requirement checkable, and is the interface small and clear? A split must include a table showing which child, or the combining step, meets each parent requirement. The server rejects one with gaps.
 2. **Build and test separately.**
    - **QA** writes *example* tests first, which go to impl straight away. It then writes *hidden* tests.
    - **Breaker** writes wrong answers from the spec and interface: at least one for each requirement, breaking only that requirement.
    - **Impl** builds from the plan. It is told that it will not see all the tests and must handle edge cases itself.
    When a piece returns to Building, only the roles whose work must change run again.
 3. **Test the tests.** Together, the tests must reject an empty answer and every wrong answer, and each test must give the same result when repeated. If they do not, QA fixes the tests or disputes the wrong answer. A test that something must *stay* true need not reject an empty answer. The server keeps a table of requirements against tests, and nothing can be accepted while a requirement has no check.
+
+   **Check the tests against the spec.** Tests written from a spec often demand things it never said, and would reject good work. So before any test can reject a result, a fresh auditor run reads the spec, interface and tests, but not the solution. It sets aside each test whose expected result the spec does not settle, and QA replaces it. The auditor's own tests in step 5 are checked the same way, by another run.
 4. **Run.** The server runs the automatic checks, the examples and the hidden tests. For automatic checks and examples, impl gets the full output. For a hidden test it gets only the requirement and the kind of failure: wrong answer, crash or too slow. Repeat until all pass.
 5. **Audit.** Each audit is a fresh run, in this order:
    1. **Blind tests.** The auditor sees only the spec and interface, and writes its own tests. They are locked before it sees anything else, so the code cannot bias them.
@@ -184,7 +186,7 @@ Two separate auditor runs, as independent as the available models allow, judge t
 
 ## 7. Getting unstuck
 
-Impl gets a limited number of failed attempts (starting value: 5, moving to a stronger model after 2). Every other role gets 3. Counts are kept per piece and role, and start again after each step below, each new plan and each revoked result. Then, in order:
+Impl gets a limited number of failed attempts (starting value: 5, moving to a different model after 2). If the same hidden test fails twice, a fresh auditor rules on that test before impl tries again. Every other role gets 3. Counts are kept per piece and role, and start again after each step below, each new plan and each revoked result. Then, in order:
 
 1. A fresh auditor decides what is at fault: impl, a test, the plan, the spec, or an accepted piece this one uses. Any role can ask for this early by raising a dispute. Losing a dispute counts as a failed attempt.
 2. **Impl at fault:** a fresh impl on a different model, given the history of what failed.
@@ -418,6 +420,8 @@ Every state transition is tested with scripted fake agents, at no model cost. Th
    - **1c. When accepted work is wrong**: challenges, suspects, revoking and rechecks.
 
    Test runs, behaviour comparison and link finding are scripted too. Planted fakes, money limits and the merge queue wait for stage 2.
+
+   **The trial comes before 1b**: the checks, run by real agents on tasks with known answers, against one agent working alone ([plans/trial.md](plans/trial.md)). Its result decides what 1b builds.
 2. **Real agents**: Claude Code, agy, Codex and OpenRouter, with the code profile, build environments and the merge queue, on single pieces and then small trees. Includes a plain `watch` command showing live activity and the tree.
 3. **TUI**, locally and over SSH.
 4. **Web view**: the public site.
@@ -432,11 +436,12 @@ Workers on strangers' machines, controlling the swarm from the web, and training
 
 - **A wrong top-level spec** makes the whole swarm accurately solve the wrong problem. Hence the one approval at the start, and judging the goal against Tyler's original words.
 - **Shared blind spots**: if all models misread a requirement the same way, every role can agree and be wrong. This is likelier when only one family is connected.
-- **Cost per piece** is high: eight agent runs even when nothing fails (design, plan review, QA, breaker, impl, audit, description, description check). Pieces that are too small are wasteful.
+- **Cost per piece** is high: ten agent runs even when nothing fails (design, plan review, QA, test check, breaker, impl, audit, check of the audit's tests, description, description check). Pieces that are too small are wasteful.
 - **Rechecks can still be large.** A fault that really changes how something widely used behaves means auditing most of what uses it. If faults are found faster than rechecks finish, new work slows to a stop, because accuracy comes first. The Health screen shows whether the backlog is growing.
 - **Stopping early is a judgement, not a proof.** Comparing behaviour can miss a difference. Random full rechecks beyond the stopping point measure how often.
 - **The goal is downstream of every piece**, so it can stay accepted only once challenges become rare.
-- **Cheap impl models are a bet.** More attempts also mean more chances to pass by luck, which puts more weight on QA and the auditor.
+- **The method is not proven.** Research supports the checking, but supports splitting work between agents only when it is large and hard ([evidence.md](evidence.md)). The trial in section 16 tests the checking before more is built.
+- **More attempts mean more chances to pass by luck**, which puts more weight on QA and the auditor.
 - **Link finders miss things**, such as calls by name or through configuration. Running the whole test suite after a revocation catches some of these, not all.
 - **Injected text can still fool a model.** Structured verdicts, fresh runs and different families reduce this but do not remove it.
 - **On a single machine**, whoever controls that machine can forge any verdict made on it.

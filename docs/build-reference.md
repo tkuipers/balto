@@ -277,4 +277,4 @@ Every state transition is tested with scripted fake agents, at no model cost. Ca
 - anything from a hidden project reaching the public site or another project
 - a full disk or lost database connection
 
-**Later, out of interest:** run a set of goals with known answers through a single agent, agy's `/teamwork` and this harness, with cheap and strong impl models, and compare wrong results presented as good, quality, cost and time. This is for learning, and nothing waits for it.
+**The trial** of the checks against a single agent comes before 1b ([plans/trial.md](plans/trial.md)). Splitting can only be compared once 1b exists, on work too large for one agent.

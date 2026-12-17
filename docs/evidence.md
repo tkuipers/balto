@@ -29,12 +29,12 @@ Searched on 2026-12-17: papers through Undermind, plus the web. Full texts were 
 - The whole loop together: splitting, blind tests, building only on accepted work, and rechecking after a revocation.
 - Work far too large for one agent, with a fair single-agent comparison.
 
-## Changes this suggests (not yet decided)
+## Changes made because of this (2026-12-17)
 
-1. **Check tests before they can reject anything.** Two judges reading only the spec and the tests found 89% of tests that demanded things the spec never said, and wrongly flagged 4% [Overspecified*].
+1. **Check tests before they can reject anything.** Judges reading only the spec and the tests found 89% of tests that demanded things the spec never said, and wrongly flagged 4%. One of the two judges did as well alone, so Balto uses one [Overspecified*].
 2. **Start impl on a strong model.** Use cheap ones for gathering information.
 3. **Split only when the work needs it.** The default is one strong agent plus the independent checks.
-4. **Measure it.** The comparison with a single agent stops being optional.
+4. **Measure it.** The comparison with a single agent stops being optional: see [plans/trial.md](plans/trial.md).
 
 ## Sources
 
