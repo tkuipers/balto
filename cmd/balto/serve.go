@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,8 +16,11 @@ import (
 	"strings"
 	"time"
 
+	"balto/internal/box"
 	"balto/internal/claude"
 	"balto/internal/client"
+	"balto/internal/gocode"
+	"balto/internal/kind"
 	m "balto/internal/machine"
 	"balto/internal/repo"
 	"balto/internal/server"
@@ -83,6 +87,11 @@ func listenSocket(path string) (net.Listener, error) {
 	return l, os.Chmod(path, 0o600)
 }
 
+// mark turns a name into one that Docker accepts as a label.
+func mark(name string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(name)))[:16]
+}
+
 func serve(ctx context.Context, addr string) error {
 	dbURL := os.Getenv("BALTO_DATABASE_URL")
 	if dbURL == "" {
@@ -115,7 +124,13 @@ func serve(ctx context.Context, addr string) error {
 
 	ctx, fail := context.WithCancelCause(ctx)
 	defer fail(nil)
-	s := server.New(db, server.Config{Repos: &repo.Store{Dir: filepath.Join(dataDir(), "repos")}})
+	repos := &repo.Store{Dir: filepath.Join(dataDir(), "repos")}
+	owner := mark("server " + dataDir())
+	if err := box.Clean(ctx, owner); err != nil {
+		slog.Warn("cannot clean up old containers; code cannot be tested without Docker", "error", err)
+	}
+	s := server.New(db, server.Config{Repos: repos, JobLimit: time.Hour, RunLease: 2 * time.Hour,
+		Kinds: map[string]kind.Kind{"go": &gocode.Kind{Repos: repos, Owner: owner, Dir: filepath.Join(dataDir(), "testing")}}})
 	if err := s.Recover(ctx); err != nil {
 		return err
 	}
@@ -149,7 +164,12 @@ func serve(ctx context.Context, addr string) error {
 
 // localPostgres starts Balto's own Postgres in Docker, or finds it running.
 func localPostgres(ctx context.Context) (string, error) {
-	const name = "balto-postgres"
+	// Each data folder has a database of its own, so that a second Balto, such as one
+	// that is being worked on, never touches the first one's.
+	name := "balto-postgres"
+	if home, err := os.UserHomeDir(); err != nil || dataDir() != filepath.Join(home, ".local", "share", "balto") {
+		name += "-" + mark(dataDir())
+	}
 	docker := func(args ...string) (string, error) {
 		out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
 		if err != nil {
@@ -179,7 +199,7 @@ func localPostgres(ctx context.Context) (string, error) {
 	} else {
 		slog.Info("starting Postgres in Docker", "container", name)
 		if _, err := docker("run", "-d", "--name", name, "--env-file", envFile, "-p", "127.0.0.1::5432",
-			"-v", "balto-postgres-data:/var/lib/postgresql", "postgres:18"); err != nil {
+			"-v", name+"-data:/var/lib/postgresql", "postgres:18"); err != nil {
 			return "", err
 		}
 	}
@@ -253,8 +273,8 @@ func runWorker(ctx context.Context, path string) error {
 		if keep < 0 || keep > 100 {
 			return fmt.Errorf("%s: keep_for_me_percent is from 0 to 100", path)
 		}
-		a := &claude.Adapter{Self: self, Dir: filepath.Join(dataDir(), "claude"), Effort: c.Effort, Keep: float64(keep) / 100}
-		if err := a.Prepare(); err != nil {
+		a := &claude.Adapter{Self: self, Owner: mark("worker " + c.Token), Dir: filepath.Join(dataDir(), "claude"), Effort: c.Effort, Keep: float64(keep) / 100}
+		if err := a.Prepare(ctx); err != nil {
 			return err
 		}
 		adapter = a

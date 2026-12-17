@@ -17,16 +17,22 @@ type Store struct {
 	Dir string
 
 	mu    sync.Mutex
-	heads map[int64]string
+	known map[int64]remote
 }
+
+type remote struct{ url, trunk, head string }
 
 func (s *Store) path(project int64) string { return filepath.Join(s.Dir, fmt.Sprint(project)+".git") }
 
 // git runs one command. Tyler's own Git settings and hooks play no part, and no
 // remote can make it run a program.
 func git(ctx context.Context, dir string, out io.Writer, args ...string) error {
+	return run(ctx, dir, nil, nil, out, args...)
+}
+
+func run(ctx context.Context, dir string, env []string, in io.Reader, out io.Writer, args ...string) error {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never"}, args...)...)
-	cmd.Dir = dir
+	cmd.Dir, cmd.Stdin, cmd.Env = dir, in, env
 	for _, k := range []string{"PATH", "HOME", "SSH_AUTH_SOCK"} {
 		if v := os.Getenv(k); v != "" {
 			cmd.Env = append(cmd.Env, k+"="+v)
@@ -71,10 +77,10 @@ func (s *Store) Refresh(ctx context.Context, project int64, url, trunk string) (
 	head := strings.TrimSpace(out.String())
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.heads == nil {
-		s.heads = map[int64]string{}
+	if s.known == nil {
+		s.known = map[int64]remote{}
 	}
-	s.heads[project] = head
+	s.known[project] = remote{url, trunk, head}
 	return head, nil
 }
 
@@ -82,7 +88,7 @@ func (s *Store) Refresh(ctx context.Context, project int64, url, trunk string) (
 func (s *Store) Head(project int64) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.heads[project]
+	return s.known[project].head
 }
 
 // Files writes a commit's files as a tar archive.
@@ -94,4 +100,127 @@ func (s *Store) Files(ctx context.Context, project int64, commit string, w io.Wr
 func (s *Store) Has(ctx context.Context, project int64, commit, path string) bool {
 	path = strings.Trim(filepath.ToSlash(filepath.Clean(path)), "/")
 	return path == "." || git(ctx, s.path(project), io.Discard, "cat-file", "-e", commit+":"+path) == nil
+}
+
+// Again fetches a project's trunk once more.
+func (s *Store) Again(ctx context.Context, project int64) (string, error) {
+	s.mu.Lock()
+	r, ok := s.known[project]
+	s.mu.Unlock()
+	if !ok {
+		return "", fmt.Errorf("project %d has no repository", project)
+	}
+	return s.Refresh(ctx, project, r.url, r.trunk)
+}
+
+// ErrConflict means that a patch does not fit the files it was applied to.
+type ErrConflict struct{ Detail string }
+
+func (e *ErrConflict) Error() string { return "the patch does not apply: " + e.Detail }
+
+// Apply applies patches to a commit, one after the other, without touching any
+// working files, and returns the resulting tree. Where the files have changed since
+// a patch was made, it merges if it can.
+func (s *Store) Apply(ctx context.Context, project int64, base string, patches ...string) (tree string, err error) {
+	tmp, err := os.MkdirTemp("", "balto-index-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmp)
+	dir, env := s.path(project), []string{"GIT_INDEX_FILE=" + filepath.Join(tmp, "index")}
+	if err := run(ctx, dir, env, nil, io.Discard, "read-tree", base+"^{tree}"); err != nil {
+		return "", err
+	}
+	for _, p := range patches {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		if err := run(ctx, dir, env, strings.NewReader(p), io.Discard, "apply", "--cached", "--3way", "--whitespace=nowarn"); err != nil {
+			return "", &ErrConflict{err.Error()}
+		}
+	}
+	var unmerged, out bytes.Buffer
+	if err := run(ctx, dir, env, nil, &unmerged, "ls-files", "--unmerged"); err != nil {
+		return "", err
+	}
+	if unmerged.Len() > 0 {
+		return "", &ErrConflict{"it changes the same lines as the trunk"}
+	}
+	err = run(ctx, dir, env, nil, &out, "write-tree")
+	return strings.TrimSpace(out.String()), err
+}
+
+// WithFiles adds files to a tree.
+func (s *Store) WithFiles(ctx context.Context, project int64, tree string, files map[string]string) (string, error) {
+	if len(files) == 0 {
+		return tree, nil
+	}
+	tmp, err := os.MkdirTemp("", "balto-index-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmp)
+	dir, env := s.path(project), []string{"GIT_INDEX_FILE=" + filepath.Join(tmp, "index")}
+	if err := run(ctx, dir, env, nil, io.Discard, "read-tree", tree); err != nil {
+		return "", err
+	}
+	for name, body := range files {
+		var blob bytes.Buffer
+		if err := run(ctx, dir, env, strings.NewReader(body), &blob, "hash-object", "-w", "--stdin"); err != nil {
+			return "", err
+		}
+		if err := run(ctx, dir, env, nil, io.Discard, "update-index", "--add", "--cacheinfo", "100644,"+strings.TrimSpace(blob.String())+","+name); err != nil {
+			return "", err
+		}
+	}
+	var out bytes.Buffer
+	err = run(ctx, dir, env, nil, &out, "write-tree")
+	return strings.TrimSpace(out.String()), err
+}
+
+// Diff returns the patch that turns one tree into another.
+func (s *Store) Diff(ctx context.Context, project int64, from, to string) (string, error) {
+	var out bytes.Buffer
+	err := git(ctx, s.path(project), &out, "diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", from, to)
+	return out.String(), err
+}
+
+// Commit makes a commit that nothing points to yet. It is never signed.
+func (s *Store) Commit(ctx context.Context, project int64, tree, parent, message string) (string, error) {
+	var out bytes.Buffer
+	env := []string{"GIT_AUTHOR_NAME=Balto", "GIT_AUTHOR_EMAIL=balto@localhost", "GIT_COMMITTER_NAME=Balto", "GIT_COMMITTER_EMAIL=balto@localhost"}
+	err := run(ctx, s.path(project), env, strings.NewReader(message), &out, "commit-tree", "--no-gpg-sign", tree, "-p", parent)
+	return strings.TrimSpace(out.String()), err
+}
+
+// Push puts a commit on the trunk. moved means that the trunk has commits that
+// this one does not build on. Nothing is ever overwritten.
+func (s *Store) Push(ctx context.Context, project int64, commit string) (moved bool, err error) {
+	s.mu.Lock()
+	r := s.known[project]
+	s.mu.Unlock()
+	err = git(ctx, s.path(project), io.Discard, "push", "--quiet", "--", r.url, commit+":refs/heads/"+r.trunk)
+	if err != nil && (strings.Contains(err.Error(), "non-fast-forward") || strings.Contains(err.Error(), "fetch first")) {
+		return true, nil
+	}
+	return false, err
+}
+
+// On reports whether a commit is on the trunk, as last fetched.
+func (s *Store) On(ctx context.Context, project int64, commit string) bool {
+	head := s.Head(project)
+	return head != "" && git(ctx, s.path(project), io.Discard, "merge-base", "--is-ancestor", commit, head) == nil
+}
+
+// Welcome lets pushes update the files of a repository that Tyler works in, as
+// long as it has no uncommitted changes. Without this, Git refuses them.
+func Welcome(ctx context.Context, url string) error {
+	if strings.Contains(url, "://") || strings.Contains(url, "@") {
+		return nil
+	}
+	var bare bytes.Buffer
+	if err := git(ctx, url, &bare, "rev-parse", "--is-bare-repository"); err != nil || strings.TrimSpace(bare.String()) == "true" {
+		return err
+	}
+	return git(ctx, url, io.Discard, "config", "receive.denyCurrentBranch", "updateInstead")
 }

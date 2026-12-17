@@ -15,6 +15,9 @@ func at(st State) Snapshot {
 	switch st {
 	case Building:
 		s.Have = Have{Plan: true, PlanOK: true}
+	case Breaking:
+		s.Late = true
+		s.Have = Have{Plan: true, PlanOK: true, Tests: true, TestsOK: true, Result: true}
 	case Testing, Arbitration, Auditing:
 		s.Have = Have{Plan: true, PlanOK: true, Tests: true, TestsOK: true, Wrong: true, Result: true}
 	case Describing:
@@ -95,6 +98,15 @@ func TestTransitions(t *testing.T) {
 		{"audit void", but(at(Auditing), func(s *Snapshot) { s.Have.Audit = true }), Event{Kind: AuditVoid, Job: AuditTests}, Auditing, []JobKey{key(Audit)}, 0, Auditor},
 		{"spec changed", at(Auditing), Event{Kind: SpecChanged}, Designing, []JobKey{key(Design)}, 3, ""},
 		{"spec changed while stuck", at(Stuck), Event{Kind: SpecChanged}, Designing, []JobKey{key(Design)}, 0, ""},
+
+		{"tested, with a late breaker", but(at(Testing), func(s *Snapshot) { s.Late, s.Have.Wrong = true, false }), Event{Kind: TestingPassed}, Breaking, []JobKey{key(WrongAnswers)}, 0, ""},
+		{"breaks in", at(Breaking), Event{Kind: WrongSubmitted}, Breaking, nil, 0, ""},
+		{"breaks caught", but(at(Breaking), func(s *Snapshot) { s.Have.Wrong = true }), Event{Kind: BreaksCaught}, Auditing, []JobKey{key(Audit), {Judge, 6}, {Judge, 7}}, 0, ""},
+		{"breaks that break nothing", but(at(Breaking), func(s *Snapshot) { s.Have.Wrong = true }), Event{Kind: BreaksBad}, Breaking, []JobKey{key(WrongAnswers)}, 0, Breaker},
+		{"a break gets past the tests", but(at(Breaking), func(s *Snapshot) { s.Have.Wrong = true }), Event{Kind: TestsBad}, Building, []JobKey{key(Tests)}, 0, QA},
+		{"the trunk moved", but(at(Landing), func(s *Snapshot) { s.Late = true }), Event{Kind: Conflict}, Building, []JobKey{key(Build)}, 0, ""},
+		{"the trunk moved under the plan", at(Landing), Event{Kind: Conflict, NeedPlan: true}, Designing, []JobKey{key(Design)}, 0, ""},
+		{"sent back for the third time", but(at(CheckingSpec), func(s *Snapshot) { s.Unread = 2 }), Event{Kind: SpecUnclear}, Talking, nil, 0, ""},
 
 		{"conversation opened", Snapshot{}, Event{Kind: Opened}, Talking, nil, 0, ""},
 		{"Tyler speaks", at(Talking), Event{Kind: Spoke}, Talking, []JobKey{key(Plan)}, 0, ""},
@@ -186,6 +198,7 @@ func TestEveryPair(t *testing.T) {
 		{"designing", at(Designing), key(Design), []Kind{PlanSubmitted, JobFailed, JobLost, RunCancelled, SpecChanged}},
 		{"reviewing", reviewing(), key(PlanReview), []Kind{PlanApproved, PlanRejected, JobFailed, JobLost, RunCancelled, SpecChanged}},
 		{"checking tests", but(at(Building), func(s *Snapshot) { s.Have.Tests = true }), key(CheckTests), []Kind{TestsFair, TestsUnfair, WrongSubmitted, ResultSubmitted, JobFailed, JobLost, RunCancelled, SpecChanged}},
+		{"breaking", at(Breaking), key(WrongAnswers), []Kind{WrongSubmitted, TestsBad, BreaksCaught, BreaksBad, JobFailed, JobLost, RunCancelled, SpecChanged}},
 		{"arbitration", at(Arbitration), key(Ruling), []Kind{RuledImpl, RuledTest, JobFailed, JobLost, RunCancelled, SpecChanged}},
 		{"audit not checked yet", but(at(Auditing), func(s *Snapshot) { s.Have.Audit = true }), AuditTests, []Kind{AuditPassed, AuditFailed, AuditVoid, JobFailed, JobLost, RunCancelled, SpecChanged}},
 		{"audit without tests", at(Auditing), key(Audit), []Kind{AuditSubmitted, AuditPassed, AuditFailed, AuditVoid, JobFailed, JobLost, RunCancelled, SpecChanged}},
@@ -194,7 +207,7 @@ func TestEveryPair(t *testing.T) {
 		{"auditing", at(Auditing), JobKey{Judge, 6}, []Kind{AuditSubmitted, JudgePassed, JudgeFailed, JobFailed, JobLost, RunCancelled, SpecChanged}},
 		{"describing", at(Describing), key(Describe), []Kind{DescSubmitted, MismatchReported, JobFailed, JobLost, RunCancelled, SpecChanged}},
 		{"checking", checking(), key(CheckDescription), []Kind{DescApproved, DescRejected, JobFailed, JobLost, RunCancelled, SpecChanged}},
-		{"landing", at(Landing), key(Build), []Kind{LandingPassed, LandingFailed, LandingRefused, RunCancelled, SpecChanged}},
+		{"landing", at(Landing), key(Build), []Kind{LandingPassed, LandingFailed, LandingRefused, Conflict, RunCancelled, SpecChanged}},
 		{"accepted", at(Accepted), key(Build), nil},
 		{"stuck", at(Stuck), key(Build), []Kind{Retried, RunCancelled, SpecChanged}},
 		{"withdrawn", at(Withdrawn), key(Build), nil},
@@ -264,9 +277,9 @@ func possible(s Snapshot) []Event {
 func TestAlwaysEnds(t *testing.T) {
 	for seed := range uint64(4000) {
 		r := rand.New(rand.NewPCG(seed, 1))
-		s := Snapshot{Judged: []int{2}}
+		s := Snapshot{Judged: []int{2}, Late: seed%2 == 1}
 		for step := 0; ; step++ {
-			ev := possible(s)
+			ev := slices.DeleteFunc(possible(s), func(e Event) bool { return e.Kind == Conflict && r.IntN(4) > 0 }) // the trunk does not move for ever
 			if len(ev) == 0 {
 				if s.State != Accepted && s.State != Stuck {
 					t.Fatalf("seed %d: nothing can happen in %s", seed, s.State)

@@ -96,6 +96,12 @@ func standIn(script string, args []string) {
 		b, _ := json.Marshal(tools)
 		fmt.Printf(`{"type":"system","subtype":"init","tools":%s,"mcp_servers":[{"name":"balto","status":"connected"}]}`+"\n", b)
 	}
+	for _, t := range ask("tools/list", nil)["tools"].([]any) {
+		if t.(map[string]any)["_meta"].(map[string]any)["anthropic/maxResultSizeChars"].(float64) < 100_000 {
+			fmt.Fprintln(os.Stderr, "long answers would be moved out of the agent's reach")
+			os.Exit(1)
+		}
+	}
 	started := false
 	for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
 		word, rest, _ := strings.Cut(strings.TrimSpace(line), " ")
@@ -146,8 +152,8 @@ func adapter(t *testing.T, script string) *Adapter {
 	if err := os.WriteFile(program, fmt.Appendf(nil, "#!/bin/sh\nexec '%s' stand-in '%s' \"$@\"\n", self, filepath.Join(dir, "script")), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	a := &Adapter{Program: program, Self: self, Dir: filepath.Join(dir, "data"), Keep: 0.3}
-	if err := a.Prepare(); err != nil {
+	a := &Adapter{Program: program, Self: self, Dir: filepath.Join(dir, "data"), Keep: 0.3, Owner: "claude-test"}
+	if err := a.Prepare(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	return a

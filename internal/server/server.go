@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -34,8 +35,10 @@ type Config struct {
 	JobGrace       time.Duration // how long after that the server waits for the worker to stop it
 	Defer          time.Duration // how long a check waits for a more independent worker
 	RunLease       time.Duration // how long one test run may take before another try
+	Retry          time.Duration // how long to wait when tests cannot be run, or work cannot land
 	LandingRepeats int
-	Repos          *repo.Store // for projects about code; without it there can be none
+	Repos          *repo.Store          // for projects about code; without it there can be none
+	Kinds          map[string]kind.Kind // the kinds of work it can test, besides toys
 }
 
 type Server struct {
@@ -58,6 +61,7 @@ func New(db *store.DB, cfg Config) *Server {
 	def(&cfg.JobGrace, time.Minute)
 	def(&cfg.Defer, 30*time.Second)
 	def(&cfg.RunLease, 5*time.Minute)
+	def(&cfg.Retry, 30*time.Second)
 	if cfg.LandingRepeats == 0 {
 		cfg.LandingRepeats = 5
 	}
@@ -66,11 +70,11 @@ func New(db *store.DB, cfg Config) *Server {
 	return s
 }
 
-// kinds are the kinds of work that the server can test.
-var kinds = map[string]kind.Kind{"toy": toy.Kind{}}
-
 func (s *Server) kind(name string) (kind.Kind, error) {
-	if k := kinds[name]; k != nil {
+	if name == "toy" {
+		return toy.Kind{}, nil
+	}
+	if k := s.cfg.Kinds[name]; k != nil {
 		return k, nil
 	}
 	return nil, fmt.Errorf("the server cannot test %q work yet", name)
@@ -222,6 +226,7 @@ type candidate struct {
 	Builder                 string
 	Project                 int64
 	Kind                    string
+	Base                    string
 }
 
 // Claim gives a worker up to free jobs. It never waits for a lock, so it cannot
@@ -244,7 +249,7 @@ func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, er
 				coalesce((select array_agg(distinct a.family) from attempts a where a.piece_id = p.id
 					and (a.outcome is null or a.outcome in ('done', 'failed', 'cancelled'))), '{}'),
 				coalesce(maker.model, ''), coalesce(maker.family, ''),
-				coalesce((select model from attempts where piece_id = p.id and duty = 'build' and outcome = 'done' order by id desc limit 1), ''), w.id, w.kind
+				coalesce((select model from attempts where piece_id = p.id and duty = 'build' and outcome = 'done' order by id desc limit 1), ''), w.id, w.kind, p.base
 			from jobs j
 			join pieces p on p.id = j.piece_id
 			join runs r on r.id = p.run_id
@@ -342,7 +347,11 @@ func (s *Server) assign(ctx context.Context, tx pgx.Tx, c candidate, worker int6
 	token, h := newToken()
 	job := &Job{Token: token, Piece: c.Piece, Duty: c.Duty, Model: model.Name, LimitSeconds: int(s.cfg.JobLimit.Seconds()), Kind: c.Kind}
 	if s.cfg.Repos != nil && c.Kind != "toy" {
-		if job.Base = s.cfg.Repos.Head(c.Project); job.Base == "" {
+		// A plan starts from the newest commit, and the rest of the work from the plan's.
+		if job.Base = c.Base; job.Base == "" || c.Duty == m.Design || slices.Contains(m.PlanDuties, c.Duty) {
+			job.Base = s.cfg.Repos.Head(c.Project)
+		}
+		if job.Base == "" {
 			return nil, nil // not fetched yet since the server started
 		}
 	}
@@ -665,15 +674,35 @@ func (s *Server) Sweep(ctx context.Context) error {
 
 // Loop sweeps and runs tests until ctx ends.
 func (s *Server) Loop(ctx context.Context, sweepEvery, testEvery time.Duration) {
-	sweep, test, fetch := time.NewTicker(sweepEvery), time.NewTicker(testEvery), time.NewTicker(30*time.Second)
+	sweep, fetch := time.NewTicker(sweepEvery), time.NewTicker(30*time.Second)
 	defer sweep.Stop()
-	defer test.Stop()
 	defer fetch.Stop()
 	report := func(what string, err error) {
 		if err != nil && ctx.Err() == nil && !errors.Is(err, store.ErrCrashed) {
 			slog.Error(what, "error", err)
 		}
 	}
+	// Testing real code takes minutes, and nothing else may wait for it.
+	var testing sync.WaitGroup
+	defer testing.Wait()
+	testing.Go(func() {
+		test := time.NewTicker(testEvery)
+		defer test.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-test.C:
+			}
+			for ctx.Err() == nil {
+				did, err := s.TestStep(ctx)
+				report("test run", err)
+				if !did || err != nil {
+					break
+				}
+			}
+		}
+	})
 	for {
 		select {
 		case <-ctx.Done():
@@ -682,14 +711,6 @@ func (s *Server) Loop(ctx context.Context, sweepEvery, testEvery time.Duration) 
 			report("sweep", s.Sweep(ctx))
 		case <-fetch.C:
 			report("fetch", s.Fetch(ctx))
-		case <-test.C:
-			for {
-				did, err := s.TestStep(ctx)
-				report("test run", err)
-				if !did || err != nil || ctx.Err() != nil {
-					break
-				}
-			}
 		}
 	}
 }

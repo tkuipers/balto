@@ -1,6 +1,6 @@
 # Stage 2a: enough for Balto to build itself
 
-Status: approved by Tyler on 2026-12-17. Tasks 1 to 4 are built.
+Status: approved by Tyler on 2026-12-17. Tasks 1 to 7 are built; the first real feature has not landed yet.
 
 ## What you get
 

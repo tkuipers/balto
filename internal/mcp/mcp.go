@@ -16,6 +16,19 @@ type Tool struct {
 	Schema      any    `json:"inputSchema"`
 }
 
+// MaxAnswer is how many characters an answer may have (starting value). Claude Code
+// moves longer ones to a file that the agent cannot open, unless the tool says that
+// it may need more than usual.
+const MaxAnswer = 200_000
+
+func (t Tool) MarshalJSON() ([]byte, error) {
+	type plain Tool
+	return json.Marshal(struct {
+		plain
+		Meta object `json:"_meta"`
+	}{plain(t), object{"anthropic/maxResultSizeChars": MaxAnswer}})
+}
+
 // Handler answers one call. bad marks the answer as a refusal or an error.
 type Handler func(ctx context.Context, tool string, args json.RawMessage) (text string, bad bool)
 
@@ -70,6 +83,9 @@ func Serve(ctx context.Context, conn io.ReadWriter, tools []Tool, call Handler) 
 				break
 			}
 			text, bad := call(ctx, p.Name, p.Args)
+			if r := []rune(text); len(r) > MaxAnswer {
+				text = string(r[:MaxAnswer-100]) + "\n... the rest was left out, because it is too long"
+			}
 			answer["result"] = object{"content": []object{{"type": "text", "text": text}}, "isError": bad}
 		default:
 			answer["error"] = object{"code": -32601, "message": "unknown method " + q.Method}

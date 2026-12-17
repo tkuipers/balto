@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -24,8 +25,9 @@ type Spec struct {
 	Writable bool
 	Env      map[string]string
 	Services []Service
-	Memory   string // default 4g
-	CPUs     string // default 4
+	Volumes  []string // folders of the image that can be written to, and are thrown away afterwards
+	Memory   string   // default 4g
+	CPUs     string   // default 4
 }
 
 // Service runs beside a container, which can reach it by its name.
@@ -71,6 +73,9 @@ func harden(s Spec) []string {
 		"--mount", mount, "--workdir", "/work", "--env", "HOME=/tmp", "--entrypoint", "sleep"}
 	for k, v := range s.Env {
 		args = append(args, "--env", k+"="+v)
+	}
+	for _, v := range s.Volumes {
+		args = append(args, "--mount", "type=volume,target="+v)
 	}
 	return args
 }
@@ -141,14 +146,20 @@ type Result struct {
 // Exec runs a command. After the limit, the whole container is stopped, since
 // there is no other way to be sure that nothing it started goes on.
 func (c *Container) Exec(ctx context.Context, limit time.Duration, maxOutput int, args ...string) (Result, error) {
+	out := &middle{limit: maxOutput}
+	r, err := c.Stream(ctx, limit, out, out, args...)
+	r.Output = out.String()
+	return r, err
+}
+
+// Stream is Exec for output that is read as it comes.
+func (c *Container) Stream(ctx context.Context, limit time.Duration, out, errs io.Writer, args ...string) (r Result, err error) {
 	run, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	cmd := exec.CommandContext(run, "docker", append([]string{"exec", c.id}, args...)...)
 	cmd.WaitDelay = 5 * time.Second
-	out := &middle{limit: maxOutput}
-	cmd.Stdout, cmd.Stderr = out, out
-	err := cmd.Run()
-	r := Result{Output: out.String()}
+	cmd.Stdout, cmd.Stderr = out, errs
+	err = cmd.Run()
 	if run.Err() != nil {
 		c.Close()
 		if ctx.Err() != nil {

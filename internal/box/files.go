@@ -245,3 +245,50 @@ func (f *Folder) Search(expr, under, pattern string) (string, error) {
 	}
 	return b.String(), err
 }
+
+// Exists reports whether there is a file or folder of this name.
+func (f *Folder) Exists(name string) bool {
+	_, err := f.root.Lstat(clean(name))
+	return err == nil
+}
+
+// Write writes a whole file, and makes the folders it is in.
+func (f *Folder) Write(name, body string) error {
+	name = clean(name)
+	if name == "." || name == ".git" || strings.HasPrefix(name, ".git/") {
+		return fmt.Errorf("%s cannot be written", name)
+	}
+	if err := f.root.MkdirAll(path.Dir(name), 0o755); err != nil {
+		return err
+	}
+	return f.root.WriteFile(name, []byte(body), 0o644)
+}
+
+// Edit replaces one piece of text in a file. The text must occur exactly once,
+// unless all is set.
+func (f *Folder) Edit(name, old, new string, all bool) error {
+	name = clean(name)
+	b, err := f.root.ReadFile(name)
+	if err != nil {
+		return err
+	}
+	if old == "" {
+		return errors.New("say which text to replace")
+	}
+	switch n := strings.Count(string(b), old); {
+	case n == 0:
+		return fmt.Errorf("that text is not in %s; it must match exactly, spaces and all", name)
+	case n > 1 && !all:
+		return fmt.Errorf("that text is in %s %d times; include more around it, or replace all", name, n)
+	}
+	return f.Write(name, strings.ReplaceAll(string(b), old, new))
+}
+
+// Remove deletes a file.
+func (f *Folder) Remove(name string) error { return f.root.Remove(clean(name)) }
+
+// ReadAll returns a whole file.
+func (f *Folder) ReadAll(name string) (string, error) {
+	b, err := f.root.ReadFile(clean(name))
+	return string(b), err
+}

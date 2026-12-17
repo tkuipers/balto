@@ -263,6 +263,11 @@ func (c *call) submitSpecCheck(ctx context.Context, args []byte) (any, error) {
 		if err := c.s.say(ctx, c.tx, c.p.ID, "auditor", strings.Join(said, "\n")); err != nil {
 			return nil, err
 		}
+		if c.p.Snap.Unread+1 >= m.MaxReadings {
+			if err := c.s.say(ctx, c.tx, c.p.ID, "balto", fmt.Sprintf("The spec has come back %d times, so the planner waits for you now.", m.MaxReadings)); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if err := c.apply(ctx, kind, 0, ""); err != nil {
 		return nil, err
@@ -1051,6 +1056,16 @@ func (s *Server) waiting(ctx context.Context, tx pgx.Tx, needs *[]Need) error {
 			*needs = append(*needs, Need{Project: w.Project, Piece: w.Piece, What: why, Do: "balto status shows the workers", Since: w.Since})
 		}
 	}
+	rows, err = tx.Query(ctx, `select w.name, l.piece_id, 'finished work cannot land: ' || l.detail, 'commit or put away your changes in ' || w.repo || '; it tries again by itself', l.at
+		from landings l join pieces p on p.id = l.piece_id join runs r on r.id = p.run_id join projects w on w.id = r.project_id where l.status = 'blocked' order by l.id`)
+	if err != nil {
+		return err
+	}
+	blocked, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Need])
+	if err != nil {
+		return err
+	}
+	*needs = append(*needs, blocked...)
 	rows, err = tx.Query(ctx, `select w.name, 0::bigint, 'run ' || r.id || ' has used its ' || r.max_attempts || ' agent runs', 'balto run allow ' || r.id || ' 20', r.created_at
 		from runs r join projects w on w.id = r.project_id where r.status = 'active'
 		and r.max_attempts <= (select count(*) from attempts a join pieces g on g.id = a.piece_id where g.run_id = r.id and g.kind = 'goal') order by r.id`)

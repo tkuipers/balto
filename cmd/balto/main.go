@@ -346,6 +346,9 @@ func piece(ctx context.Context, args []string, out io.Writer) error {
 	if d.Description != nil {
 		fmt.Fprintf(out, "\n  %s\n  %s\n  solution: %s\n", clean(d.Description.Summary), clean(d.Description.Body), d.Solution)
 	}
+	if d.Commit != "" {
+		fmt.Fprintf(out, "\n  landed as %s\n", d.Commit)
+	}
 	fmt.Fprintln(out)
 	for _, t := range d.History {
 		line := fmt.Sprintf("%s  %s", t.At.Local().Format(time.DateTime), strings.ReplaceAll(t.Event, "_", " "))

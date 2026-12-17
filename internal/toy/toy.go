@@ -93,10 +93,16 @@ func Run(s Solution, t Test, repeat int) (failure, got string) {
 // Kind is toy work, as the rest of Balto sees it.
 type Kind struct{}
 
-func (Kind) CheckSolution(raw json.RawMessage) error { _, err := ParseSolution(raw); return err }
-func (Kind) CheckTest(raw json.RawMessage) error     { _, err := ParseTest(raw); return err }
+func (Kind) Late() bool { return false }
 
-func (Kind) CheckWrong(raw json.RawMessage) error {
+func (Kind) CheckSolution(_ context.Context, _ kind.Ground, raw json.RawMessage) error {
+	_, err := ParseSolution(raw)
+	return err
+}
+
+func (Kind) CheckTest(raw json.RawMessage) error { _, err := ParseTest(raw); return err }
+
+func (Kind) CheckWrong(_ context.Context, _ kind.Ground, raw json.RawMessage) error {
 	s, err := ParseSolution(raw)
 	if err == nil && !s.Steady() {
 		err = fmt.Errorf("a wrong answer must always behave the same way")
@@ -104,9 +110,15 @@ func (Kind) CheckWrong(raw json.RawMessage) error {
 	return err
 }
 
-func (Kind) Empty() json.RawMessage { return json.RawMessage(`{"table":{}}`) }
+func (Kind) Empty(kind.Ground) json.RawMessage { return json.RawMessage(`{"table":{}}`) }
 
-func (Kind) Run(_ context.Context, solution json.RawMessage, tests []json.RawMessage, repeats int) ([][]kind.Outcome, error) {
+func (Kind) Inspect(context.Context, kind.Ground, json.RawMessage) (string, error) { return "", nil }
+
+func (Kind) Proves(context.Context, kind.Ground, json.RawMessage, json.RawMessage) (string, error) {
+	return "", nil
+}
+
+func (Kind) Run(_ context.Context, _ kind.Ground, solution json.RawMessage, tests []json.RawMessage, repeats int) ([][]kind.Outcome, error) {
 	s, err := ParseSolution(solution)
 	if err != nil {
 		return nil, err

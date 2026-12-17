@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"balto/internal/engine"
+	"balto/internal/kind"
 	m "balto/internal/machine"
 )
 
@@ -219,6 +220,7 @@ type Plan struct {
 	Interface   string `json:"interface"`
 	Approach    string `json:"approach"`
 	Constraints string `json:"constraints"`
+	Patch       string `json:"patch,omitempty"` // for code: the new functions, empty
 }
 
 type TestCase struct {
@@ -264,6 +266,7 @@ type PieceView struct {
 	TestCounts  []TestCount     `json:"test_counts,omitempty"`
 	Description *Description    `json:"description,omitempty"`
 	Failures    []string        `json:"earlier_failures,omitempty"`
+	Stub        string          `json:"empty_functions,omitempty"` // for code: the plan's patch
 
 	// For a conversation.
 	Version  int         `json:"spec_version,omitempty"`
@@ -300,6 +303,9 @@ func (c *call) getPiece(ctx context.Context) (v PieceView, err error) {
 		}
 	}
 	duty := c.a.Key.Duty
+	if duty != m.Design {
+		v.Stub = c.p.Stub
+	}
 	switch duty {
 	case m.Design, m.Tests, m.Build:
 		v.Guidance = c.p.Guidance
@@ -309,6 +315,11 @@ func (c *call) getPiece(ctx context.Context) (v PieceView, err error) {
 		v.Plan = &plan
 	case m.Tests, m.WrongAnswers, m.Audit:
 		v.Interface = plan.Interface
+		if duty == m.WrongAnswers && c.p.ResultID != nil { // a late breaker works on the solution
+			if err = c.tx.QueryRow(ctx, "select solution from results where id = $1", c.p.ResultID).Scan(&v.Solution); err != nil {
+				return
+			}
+		}
 	case m.CheckTests:
 		v.Interface = plan.Interface
 		if v.Tests, err = c.testsToCheck(ctx); err != nil {
@@ -328,6 +339,11 @@ func (c *call) getPiece(ctx context.Context) (v PieceView, err error) {
 		}
 	case m.Judge:
 		v.Interface, v.Judge = plan.Interface, m.JudgeRequirement(c.a.Key.Slot)
+		if c.p.Work != "toy" {
+			if err = c.tx.QueryRow(ctx, "select solution from results where id = $1", c.p.ResultID).Scan(&v.Solution); err != nil {
+				return
+			}
+		}
 	case m.Build:
 		v.Plan = &plan
 		if v.Examples, err = c.examples(ctx); err != nil {
@@ -464,7 +480,7 @@ func (c *call) runExamples(ctx context.Context, args json.RawMessage) (any, erro
 	if err != nil {
 		return nil, err
 	}
-	if err := k.CheckSolution(in.Solution); err != nil {
+	if err := k.CheckSolution(ctx, c.ground(), in.Solution); err != nil {
 		return nil, refuse("bad_arguments", "%v", err)
 	}
 	tests, err := c.examples(ctx)
@@ -476,7 +492,7 @@ func (c *call) runExamples(ctx context.Context, args json.RawMessage) (any, erro
 	for _, t := range tests {
 		bodies = append(bodies, t.Body)
 	}
-	runs, err := k.Run(ctx, in.Solution, bodies, 1)
+	runs, err := k.Run(ctx, c.ground(), in.Solution, bodies, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -487,10 +503,30 @@ func (c *call) runExamples(ctx context.Context, args json.RawMessage) (any, erro
 	return map[string]any{"examples": out}, nil
 }
 
+// ground is what this job's piece stands on.
+func (c *call) ground() kind.Ground {
+	return kind.Ground{Project: c.p.ProjectID, Base: c.p.Base, Empty: c.p.Stub}
+}
+
 func (c *call) submitPlan(ctx context.Context, args json.RawMessage) (any, error) {
 	var in Plan
 	if e := decode(args, &in); e != nil {
 		return nil, e
+	}
+	if c.p.Work == "toy" && in.Patch != "" {
+		return nil, refuse("bad_arguments", "a toy has no code")
+	} else if c.p.Work != "toy" {
+		if err := c.tx.QueryRow(ctx, "select base from attempts where id = $1", c.a.ID).Scan(&c.p.Base); err != nil {
+			return nil, err
+		}
+		c.p.Stub = in.Patch
+		k, err := c.s.kind(c.p.Work)
+		if err != nil {
+			return nil, err
+		}
+		if err := k.CheckSolution(ctx, c.ground(), k.Empty(c.ground())); err != nil {
+			return nil, refuse("bad_patch", "%v", err)
+		}
 	}
 	if in.Interface == "" || in.Approach == "" {
 		return nil, refuse("bad_arguments", "a plan needs an interface and an approach")
@@ -499,8 +535,8 @@ func (c *call) submitPlan(ctx context.Context, args json.RawMessage) (any, error
 		return nil, e
 	}
 	var id int64
-	if err := c.tx.QueryRow(ctx, "insert into plans (piece_id, attempt_id, interface, approach, constraints) values ($1, $2, $3, $4, $5) returning id",
-		c.p.ID, c.a.ID, in.Interface, in.Approach, in.Constraints).Scan(&id); err != nil {
+	if err := c.tx.QueryRow(ctx, "insert into plans (piece_id, attempt_id, interface, approach, constraints, patch) values ($1, $2, $3, $4, $5, $6) returning id",
+		c.p.ID, c.a.ID, in.Interface, in.Approach, in.Constraints, in.Patch).Scan(&id); err != nil {
 		return nil, err
 	}
 	return none{}, c.apply(ctx, m.PlanSubmitted, id, "")
@@ -643,7 +679,7 @@ func (c *call) submitWrongAnswers(ctx context.Context, args json.RawMessage) (an
 		if !slices.Contains(tested, a.Requirement) {
 			return nil, refuse("bad_arguments", "answer %d: there is no tested requirement %d", i+1, a.Requirement)
 		}
-		if err := k.CheckWrong(a.Solution); err != nil {
+		if err := k.CheckWrong(ctx, c.ground(), a.Solution); err != nil {
 			return nil, refuse("bad_arguments", "answer %d: %v", i+1, err)
 		}
 		covered[a.Requirement] = true
@@ -669,7 +705,7 @@ func (c *call) submitResult(ctx context.Context, args json.RawMessage) (any, err
 	if err != nil {
 		return nil, err
 	}
-	if err := k.CheckSolution(in.Solution); err != nil {
+	if err := k.CheckSolution(ctx, c.ground(), in.Solution); err != nil {
 		return nil, refuse("bad_arguments", "%v", err)
 	}
 	var id int64

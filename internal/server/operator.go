@@ -12,6 +12,7 @@ import (
 
 	"balto/internal/engine"
 	m "balto/internal/machine"
+	"balto/internal/repo"
 )
 
 // The operator's actions. They are reachable only through the private socket.
@@ -60,6 +61,8 @@ func (s *Server) AddProject(ctx context.Context, q ProjectRequest) (id int64, er
 			if err == nil {
 				err = refuse("bad_repo", "cannot use that repository: %v", bad)
 			}
+		} else {
+			err = repo.Welcome(ctx, q.Repo)
 		}
 	}
 	if taken(err) {
@@ -297,6 +300,7 @@ type PieceDetail struct {
 	Solution    json.RawMessage `json:"solution,omitempty"` // only once accepted
 	Description *Description    `json:"description,omitempty"`
 	Facts       *engine.Facts   `json:"facts,omitempty"`
+	Commit      string          `json:"commit,omitempty"` // where it landed
 	History     []Transition    `json:"history"`
 }
 
@@ -320,6 +324,9 @@ func (s *Server) Piece(ctx context.Context, id int64) (d PieceDetail, err error)
 				Scan(&d.Description.Summary, &d.Description.Body, &d.Facts, &d.Solution); err != nil {
 				return err
 			}
+		}
+		if err := tx.QueryRow(ctx, "select commit from landings where piece_id = $1 and status = 'landed'", id).Scan(&d.Commit); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
 		}
 		rows, err := tx.Query(ctx, `select t.at, t.event, t.from_state, t.to_state, t.charged, coalesce(a.model, ''), t.reason, t.detail
 			from transitions t left join attempts a on a.id = t.attempt_id where t.piece_id = $1 order by t.id`, id)

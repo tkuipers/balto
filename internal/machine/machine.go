@@ -22,6 +22,7 @@ const (
 	Building    State = "building"
 	Testing     State = "testing"
 	Arbitration State = "arbitration"
+	Breaking    State = "breaking" // for code: do the tests notice when the solution is broken?
 	Auditing    State = "auditing"
 	Describing  State = "describing"
 	Landing     State = "landing"
@@ -30,7 +31,7 @@ const (
 	Withdrawn   State = "withdrawn"
 )
 
-var States = []State{Talking, CheckingSpec, Ready, Analysing, HandedOff, Designing, Building, Testing, Arbitration, Auditing, Describing, Landing, Accepted, Stuck, Withdrawn}
+var States = []State{Talking, CheckingSpec, Ready, Analysing, HandedOff, Designing, Building, Testing, Arbitration, Breaking, Auditing, Describing, Landing, Accepted, Stuck, Withdrawn}
 
 type Role string
 
@@ -137,6 +138,8 @@ type Snapshot struct {
 	Lost   int
 	Judged []int // numbers of the requirements that code cannot test
 	Change bool  // a conversation about a project that already has work in it
+	Late   bool  // the breaker breaks the finished solution, instead of writing wrong answers beforehand
+	Unread int   // how often an auditor has sent the spec back since Tyler last did something
 	Live   []JobKey
 	Have   Have
 }
@@ -173,6 +176,9 @@ const (
 	RuledImpl        Kind = "ruled_impl"
 	RuledTest        Kind = "ruled_test"
 	TestingPassed    Kind = "testing_passed"
+	BreaksCaught     Kind = "breaks_caught"
+	BreaksBad        Kind = "breaks_bad" // the breaker's changes do not break what they should
+	Conflict         Kind = "conflict"   // the trunk has moved, and the solution no longer fits it
 	AuditSubmitted   Kind = "audit_submitted"
 	AuditVoid        Kind = "audit_void" // the verdict rested on tests that were set aside
 	AuditPassed      Kind = "audit_passed"
@@ -195,7 +201,7 @@ const (
 var Kinds = []Kind{Opened, Spoke, Answered, SaidReady, SpecEdited, SpecSent, SignedOff, SpecClear, SpecUnclear,
 	ChangesSubmitted, ChangesApproved, ChangesRejected, SpecChanged,
 	Created, PlanSubmitted, PlanApproved, PlanRejected, TestsSubmitted, TestsFair, TestsUnfair, WrongSubmitted,
-	ResultSubmitted, TestsBad, SolutionFailed, TestQuestioned, RuledImpl, RuledTest, TestingPassed,
+	ResultSubmitted, TestsBad, SolutionFailed, TestQuestioned, RuledImpl, RuledTest, TestingPassed, BreaksCaught, BreaksBad, Conflict,
 	AuditSubmitted, AuditVoid, AuditPassed, AuditFailed, JudgePassed,
 	JudgeFailed, DescSubmitted, DescApproved, DescRejected, MismatchReported, LandingPassed,
 	LandingFailed, LandingRefused, JobFailed, JobLost, RunCancelled, Retried}
@@ -210,6 +216,7 @@ type Event struct {
 	Read      bool // SignedOff: an auditor has already read this version
 	Ask       bool // ChangesApproved: Tyler must decide something first
 	NeedTests bool // RuledImpl, RuledTest: a requirement has no test left
+	NeedPlan  bool // Conflict: the plan no longer fits either
 }
 
 type Decision struct {
@@ -243,7 +250,8 @@ var AuditTests = JobKey{CheckTests, 1}
 // serverIn gives the state in which each of the server's own findings is valid.
 var serverIn = map[Kind]State{
 	TestsBad: Testing, SolutionFailed: Testing, TestQuestioned: Testing, TestingPassed: Testing,
-	LandingPassed: Landing, LandingFailed: Landing, LandingRefused: Landing,
+	BreaksCaught: Breaking, BreaksBad: Breaking,
+	LandingPassed: Landing, LandingFailed: Landing, LandingRefused: Landing, Conflict: Landing,
 }
 
 func (s State) Final() bool { return s == Accepted || s == Withdrawn || s == HandedOff }
@@ -276,8 +284,10 @@ func Want(s Snapshot) []JobKey {
 	case Building:
 		need(!h.Tests, Tests)
 		need(h.Tests && !h.TestsOK, CheckTests)
-		need(!h.Wrong, WrongAnswers)
+		need(!h.Wrong && !s.Late, WrongAnswers)
 		need(!h.Result, Build)
+	case Breaking:
+		need(!h.Wrong, WrongAnswers)
 	case Arbitration:
 		need(true, Ruling)
 	case Auditing:
@@ -299,11 +309,19 @@ func Want(s Snapshot) []JobKey {
 	return w
 }
 
-// WantRun names the test run the server itself must do in this state, or "".
-func WantRun(s State) string {
-	switch s {
+// MaxReadings is how often an auditor may send a spec back before the planner
+// stops trying to settle it alone, and waits for Tyler (starting value).
+const MaxReadings = 3
+
+// WantRun names the test run the server itself must do in this position, or "".
+func WantRun(s Snapshot) string {
+	switch s.State {
 	case Testing:
 		return "testing"
+	case Breaking:
+		if s.Have.Wrong {
+			return "breaking"
+		}
 	case Landing:
 		return "landing"
 	}
@@ -359,13 +377,14 @@ func Next(s Snapshot, e Event) (Decision, error) {
 		a.Live = slices.Delete(a.Live, i, i+1)
 		d.Ended = &e.Job
 	}
-	if st, ok := serverIn[e.Kind]; ok && s.State != st {
+	if st, ok := serverIn[e.Kind]; ok && s.State != st && !(e.Kind == TestsBad && s.State == Breaking) {
 		return refuse()
 	}
 
 	// A new result makes every check of the old one void.
 	dropResult := func() {
 		h.Result, h.Audit, h.AuditOK, h.JudgesOK, h.Desc = false, false, false, nil, false
+		h.Wrong = h.Wrong && !s.Late
 		a.State = Building
 	}
 	// Tyler has signed off on a version that has been read.
@@ -387,6 +406,7 @@ func Next(s Snapshot, e Event) (Decision, error) {
 		if !open {
 			return refuse()
 		}
+		a.Unread = 0
 		if h.Signed = false; s.State == Stuck { // Tyler has stepped in, so everybody may try again
 			h.Changes, a.Left, a.Failed, a.Lost = false, "", map[Role]int{}, 0
 		}
@@ -413,7 +433,8 @@ func Next(s Snapshot, e Event) (Decision, error) {
 			proceed()
 		}
 	case SpecUnclear:
-		a.State, h.Replied, h.Signed = Talking, false, false
+		a.Unread++
+		a.State, h.Replied, h.Signed = Talking, a.Unread >= MaxReadings, false
 	case ChangesSubmitted:
 		h.Changes = true
 	case ChangesApproved:
@@ -477,7 +498,19 @@ func Next(s Snapshot, e Event) (Decision, error) {
 		a.State = Building
 		d.Charge = QA
 	case TestingPassed:
+		if a.State = Auditing; s.Late {
+			a.State = Breaking
+		}
+	case BreaksCaught:
 		a.State = Auditing
+	case BreaksBad:
+		h.Wrong = false
+		d.Charge = Breaker
+	case Conflict:
+		dropResult()
+		if e.NeedPlan {
+			a.State, a.Have = Designing, Have{}
+		}
 	case AuditPassed:
 		h.Audit, h.AuditOK = true, true
 	case JudgePassed:
@@ -513,7 +546,7 @@ func Next(s Snapshot, e Event) (Decision, error) {
 		return refuse()
 	}
 
-	if a.State == Building && h.Tests && h.TestsOK && h.Wrong && h.Result {
+	if a.State == Building && h.Tests && h.TestsOK && (h.Wrong || s.Late) && h.Result {
 		a.State = Testing
 	}
 	if a.State == Auditing && h.AuditOK && len(Want(a)) == 0 {

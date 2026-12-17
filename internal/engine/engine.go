@@ -30,6 +30,7 @@ type Piece struct {
 	Kind                   string // goal, or plan for a conversation
 	Work                   string // the project's kind of work
 	RunStatus, Guidance    string
+	Base, Stub             string // for code: the commit it stands on, and the plan's empty functions
 	Snap                   m.Snapshot
 	PlanID, TestsAttempt   *int64
 	WrongAttempt, ResultID *int64
@@ -61,16 +62,17 @@ func Lock(ctx context.Context, tx pgx.Tx, id int64, whole bool) (*Piece, error) 
 	}
 	s := &p.Snap
 	if err := tx.QueryRow(ctx, `select kind, state, left_state, guidance, failed, lost, plan_id, plan_ok, tests_attempt, tests_ok,
-			wrong_attempt, result_id, audit_attempt, audit_ok, judges_ok, description_id, replied, signed, pinned_spec, changes_id
+			wrong_attempt, result_id, audit_attempt, audit_ok, judges_ok, description_id, replied, signed, pinned_spec, changes_id, base, stub, unread
 		from pieces where id = $1 for no key update`, id).
 		Scan(&p.Kind, &s.State, &s.Left, &p.Guidance, &s.Failed, &s.Lost, &p.PlanID, &s.Have.PlanOK, &p.TestsAttempt, &s.Have.TestsOK,
 			&p.WrongAttempt, &p.ResultID, &p.AuditAttempt, &s.Have.AuditOK, &s.Have.JudgesOK, &p.DescID,
-			&s.Have.Replied, &s.Have.Signed, &p.PinnedSpec, &p.ChangesID); err != nil {
+			&s.Have.Replied, &s.Have.Signed, &p.PinnedSpec, &p.ChangesID, &p.Base, &p.Stub, &s.Unread); err != nil {
 		return nil, err
 	}
 	s.Have.Plan, s.Have.Tests, s.Have.Wrong = p.PlanID != nil, p.TestsAttempt != nil, p.WrongAttempt != nil
 	s.Have.Result, s.Have.Desc = p.ResultID != nil, p.DescID != nil
 	s.Have.Audit, s.Have.Changes = p.AuditAttempt != nil, p.ChangesID != nil
+	s.Late = p.Work != "toy"
 	if err := tx.QueryRow(ctx, `select s.id, coalesce((select array_agg(number order by number) from requirements
 			where spec_id = s.id and judged), '{}')
 		from specs s where piece_id = $1 order by version desc limit 1`, id).Scan(&p.SpecID, &s.Judged); err != nil && !(p.Kind == "plan" && errors.Is(err, pgx.ErrNoRows)) {
@@ -116,7 +118,7 @@ func Apply(ctx context.Context, tx pgx.Tx, p *Piece, c Change, now time.Time) er
 			slog.Error("refused to accept a piece that reached the end", "piece", p.ID, "problems", problems)
 		}
 	}
-	from := p.Snap.State
+	from, ran := p.Snap.State, m.WantRun(p.Snap)
 	d, err := m.Next(p.Snap, c.Event)
 	if err != nil {
 		return err
@@ -173,8 +175,8 @@ func Apply(ctx context.Context, tx pgx.Tx, p *Piece, c Change, now time.Time) er
 	if h.AuditOK && p.AuditAttempt == nil {
 		p.AuditAttempt = &c.Attempt // an audit that had no tests to check
 	}
-	if c.Event.Kind == m.SpecChanged {
-		// Every piece of work so far was made for the old spec.
+	if c.Event.Kind == m.SpecChanged || (c.Event.Kind == m.Conflict && c.Event.NeedPlan) {
+		// Every piece of work so far was made for something else.
 		p.PlanID, p.TestsAttempt, p.WrongAttempt, p.ResultID, p.DescID, p.AuditAttempt = nil, nil, nil, nil, nil, nil
 	}
 	if h.JudgesOK == nil {
@@ -182,10 +184,11 @@ func Apply(ctx context.Context, tx pgx.Tx, p *Piece, c Change, now time.Time) er
 	}
 	exec(`update pieces set state = $2, left_state = $3, failed = $4, lost = $5, plan_id = $6, plan_ok = $7, tests_attempt = $8,
 			wrong_attempt = $9, result_id = $10, audit_ok = $11, judges_ok = $12, description_id = $13, tests_ok = $14,
-			audit_attempt = $15, replied = $16, signed = $17, pinned_spec = $18, changes_id = $19 where id = $1`,
+			audit_attempt = $15, replied = $16, signed = $17, pinned_spec = $18, changes_id = $19,
+			base = $20, stub = $21, unread = $22 where id = $1`,
 		p.ID, a.State, a.Left, a.Failed, a.Lost, p.PlanID, h.PlanOK, p.TestsAttempt,
 		p.WrongAttempt, p.ResultID, h.AuditOK, h.JudgesOK, p.DescID, h.TestsOK,
-		p.AuditAttempt, h.Replied, h.Signed, p.PinnedSpec, p.ChangesID)
+		p.AuditAttempt, h.Replied, h.Signed, p.PinnedSpec, p.ChangesID, p.Base, p.Stub, a.Unread)
 	if a.State == m.HandedOff || a.State == m.Withdrawn {
 		exec("update conversations set closed = true where piece_id = $1", p.ID)
 	}
@@ -198,7 +201,9 @@ func Apply(ctx context.Context, tx pgx.Tx, p *Piece, c Change, now time.Time) er
 
 	if from != a.State {
 		exec(`update test_runs set status = 'cancelled', ended_at = $2 where piece_id = $1 and status in ('queued', 'running')`, p.ID, now)
-		if purpose := m.WantRun(a.State); purpose != "" {
+	}
+	if purpose := m.WantRun(a); purpose != ran || from != a.State {
+		if purpose != "" {
 			exec(`insert into test_runs (piece_id, purpose, result_id, tests_attempt, created_at) values ($1, $2, $3, $4, $5)`,
 				p.ID, purpose, p.ResultID, p.TestsAttempt, now)
 		}
@@ -257,8 +262,8 @@ func AcceptProblems(ctx context.Context, tx pgx.Tx, piece int64) ([]string, erro
 		{"a requirement has no test", `select exists (select from requirements q where not q.judged
 			and q.spec_id = (select id from specs where piece_id = $1 order by version desc limit 1)
 			and not exists (select from (` + ActiveTests + `) t where t.requirement = q.number))`},
-		{"the tests were not tested against wrong answers", `select not exists (select from pieces p join test_runs r on r.piece_id = p.id
-			and r.purpose = 'testing' and r.status = 'passed' and r.result_id = p.result_id and r.tests_attempt = p.tests_attempt where p.id = $1)`},
+		{"the tests were not tested against wrong answers", `select not exists (select from pieces p join runs u on u.id = p.run_id join projects j on j.id = u.project_id
+			join test_runs r on r.piece_id = p.id and r.purpose = case j.kind when 'toy' then 'testing' else 'breaking' end and r.status = 'passed' and r.result_id = p.result_id and r.tests_attempt = p.tests_attempt where p.id = $1)`},
 		{"a test has not passed on this result", `select exists (select from (` + ActiveTests + `) t where not exists (
 			select from test_results o join test_runs r on r.id = o.run_id join pieces p on p.id = r.piece_id
 			where o.test_id = t.id and o.passed and r.purpose = 'landing' and r.status = 'passed' and r.result_id = p.result_id))`},

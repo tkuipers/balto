@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -28,6 +30,7 @@ type work struct {
 	Lease             int
 
 	kind     kind.Kind
+	ground   kind.Ground
 	solution json.RawMessage
 	tests    []TestCase
 	bodies   []json.RawMessage
@@ -37,11 +40,12 @@ type work struct {
 
 // findings is what a run found out. At most one of bad and failed is set.
 type findings struct {
-	results map[int64]kind.Outcome
-	unfit   map[int64]bool // auditor tests that give different results when repeated
-	bad     string         // what is wrong with the tests
-	failed  string         // what is wrong with the solution, safe to show impl
-	detail  string         // the same in full, for the operator
+	results  map[int64]kind.Outcome
+	unfit    map[int64]bool // auditor tests that give different results when repeated
+	unbroken string         // what is wrong with a late breaker's changes
+	bad      string         // what is wrong with the tests
+	failed   string         // what is wrong with the solution, safe to show impl
+	detail   string         // the same in full, for the operator
 }
 
 // Recover queues the test runs that the last server was doing when it ended.
@@ -59,15 +63,22 @@ func (s *Server) TestStep(ctx context.Context) (bool, error) {
 	if err != nil || w == nil {
 		return false, err
 	}
+	if lander, ok := w.kind.(kind.Lander); ok && w.Purpose == "landing" {
+		return true, s.land(ctx, w, lander)
+	}
 	f, err := w.run(ctx, s.cfg.LandingRepeats)
 	if err != nil {
-		// The machinery failed, not the work. Another try gets another lease.
-		return true, errors.Join(err, s.db.Tx(ctx, "test requeue", func(tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, "update test_runs set status = 'queued' where id = $1 and lease = $2 and status = 'running'", w.ID, w.Lease)
-			return err
-		}))
+		return true, errors.Join(err, s.later(ctx, w, s.cfg.Retry))
 	}
 	return true, s.finishRun(ctx, w, f)
+}
+
+// later gives up on a run for now. The machinery failed, not the work, so it is tried again after a while.
+func (s *Server) later(ctx context.Context, w *work, wait time.Duration) error {
+	return s.db.Tx(ctx, "test later", func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, "update test_runs set lease_until = $3 where id = $1 and lease = $2 and status = 'running'", w.ID, w.Lease, s.now().Add(wait))
+		return err
+	})
 }
 
 var errIdle = errors.New("no test run is waiting")
@@ -99,8 +110,8 @@ func (s *Server) claimRun(ctx context.Context) (*work, error) {
 
 func (s *Server) load(ctx context.Context, tx pgx.Tx, w *work) error {
 	var work string
-	err := tx.QueryRow(ctx, `select r.solution, j.kind from results r join pieces p on p.id = r.piece_id
-		join runs u on u.id = p.run_id join projects j on j.id = u.project_id where r.id = $1`, w.Result).Scan(&w.solution, &work)
+	err := tx.QueryRow(ctx, `select r.solution, j.kind, j.id, p.base, p.stub from results r join pieces p on p.id = r.piece_id
+		join runs u on u.id = p.run_id join projects j on j.id = u.project_id where r.id = $1`, w.Result).Scan(&w.solution, &work, &w.ground.Project, &w.ground.Base, &w.ground.Empty)
 	if err != nil {
 		return err
 	}
@@ -142,17 +153,30 @@ func (s *Server) load(ctx context.Context, tx pgx.Tx, w *work) error {
 // could not be run, and says nothing about the work.
 func (w *work) run(ctx context.Context, landingRepeats int) (findings, error) {
 	f := findings{results: map[int64]kind.Outcome{}, unfit: map[int64]bool{}}
+	if w.Purpose == "breaking" {
+		return f, w.breaks(ctx, &f)
+	}
 	if w.Purpose != "landing" {
 		var err error
 		if f.bad, err = w.testTheTests(ctx, &f); f.bad != "" || err != nil {
 			return f, err
 		}
 	}
+	if w.Purpose == "testing" {
+		problem, err := w.kind.Inspect(ctx, w.ground, w.solution)
+		if err != nil {
+			return f, err
+		}
+		if problem != "" {
+			f.failed, f.detail = problem, problem // nothing here is hidden from impl
+			return f, nil
+		}
+	}
 	repeats := 1
 	if w.Purpose == "landing" {
 		repeats = landingRepeats
 	}
-	runs, err := w.kind.Run(ctx, w.solution, w.bodies, repeats)
+	runs, err := w.kind.Run(ctx, w.ground, w.solution, w.bodies, repeats)
 	if err != nil {
 		return f, err
 	}
@@ -177,6 +201,32 @@ func (w *work) run(ctx context.Context, landingRepeats int) (findings, error) {
 	return f, nil
 }
 
+// breaks makes sure that each of a late breaker's changes really breaks something,
+// and that the tests notice it.
+func (w *work) breaks(ctx context.Context, f *findings) error {
+	for i, b := range w.wrong {
+		problem, err := w.kind.Proves(ctx, w.ground, w.solution, b.Solution)
+		if err != nil {
+			return err
+		}
+		if problem != "" {
+			f.unbroken = fmt.Sprintf("change %d, for requirement %d: %s", i+1, b.Requirement, problem)
+			return nil
+		}
+	}
+	for _, b := range w.wrong {
+		runs, err := w.kind.Run(ctx, w.ground, b.Solution, w.bodies, 1)
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(runs, func(r []kind.Outcome) bool { return failed(r).Failure != "" }) {
+			f.bad = fmt.Sprintf("every test passes although requirement %d is broken. The work with the change in it: %s", b.Requirement, b.Solution)
+			return nil
+		}
+	}
+	return nil
+}
+
 // failed returns the first failure among a test's repeats, or its last pass.
 func failed(repeats []kind.Outcome) (o kind.Outcome) {
 	for _, o = range repeats {
@@ -191,9 +241,12 @@ func failed(repeats []kind.Outcome) (o kind.Outcome) {
 // it must say nothing about the solution. In an audit run it only finds the
 // auditor's unfit tests, since those are not QA's to mend.
 func (w *work) testTheTests(ctx context.Context, f *findings) (string, error) {
-	answers := []json.RawMessage{w.kind.Empty()}
+	answers := []json.RawMessage{w.kind.Empty(w.ground)}
 	names := []string{"the empty answer"}
 	for _, a := range w.wrong {
+		if w.kind.Late() {
+			break // those are tried later, against the finished work
+		}
 		answers = append(answers, a.Solution)
 		names = append(names, fmt.Sprintf("a wrong answer for requirement %d: %s", a.Requirement, a.Solution))
 	}
@@ -206,7 +259,7 @@ func (w *work) testTheTests(ctx context.Context, f *findings) (string, error) {
 		return fmt.Sprintf("requirement %d has no test", r), nil
 	}
 	for i, a := range answers {
-		runs, err := w.kind.Run(ctx, a, w.bodies, 2)
+		runs, err := w.kind.Run(ctx, w.ground, a, w.bodies, 2)
 		if err != nil {
 			return "", err
 		}
@@ -252,7 +305,7 @@ func (s *Server) finishRun(ctx context.Context, w *work, f findings) error {
 			return err
 		}
 		status := "passed"
-		if f.bad != "" || f.failed != "" {
+		if f.bad != "" || f.failed != "" || f.unbroken != "" {
 			status = "failed"
 		}
 		// A run that was cancelled, or taken over after its lease ran out, changes nothing.
@@ -262,7 +315,7 @@ func (s *Server) finishRun(ctx context.Context, w *work, f findings) error {
 			return err
 		}
 		for id, o := range f.results {
-			if _, err := tx.Exec(ctx, "insert into test_results values ($1, $2, $3, $4, $5)", w.ID, id, o.Failure == "", o.Failure, o.Got); err != nil {
+			if _, err := tx.Exec(ctx, "insert into test_results values ($1, $2, $3, $4, $5) on conflict do nothing", w.ID, id, o.Failure == "", o.Failure, o.Got); err != nil {
 				return err
 			}
 		}
@@ -281,13 +334,20 @@ func (s *Server) finishRun(ctx context.Context, w *work, f findings) error {
 				}
 			}
 			return nil // what they found counts once they have been checked against the spec
+		case f.unbroken != "":
+			ev.Event.Kind, ev.Reason = m.BreaksBad, f.unbroken
 		case f.bad != "":
 			ev.Event.Kind, ev.Reason = m.TestsBad, f.bad
+		case w.Purpose == "breaking":
+			ev.Event.Kind = m.BreaksCaught
 		case w.Purpose == "landing" && f.failed != "":
 			ev.Event.Kind = m.LandingFailed
 			ev.Reason = "repeating the tests before landing: " + f.failed
 		case w.Purpose == "landing":
 			ev.Event.Kind = m.LandingPassed
+			if _, err := tx.Exec(ctx, "update landings set status = 'landed' where piece_id = $1 and status in ('pending', 'blocked')", w.Piece); err != nil {
+				return err
+			}
 		case questioned:
 			ev.Event.Kind, ev.Reason = m.TestQuestioned, "a hidden test has failed twice; an auditor will say whether the test or the work is wrong"
 		case f.failed != "":

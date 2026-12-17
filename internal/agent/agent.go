@@ -14,8 +14,8 @@ import (
 //go:embed prompts/*.md
 var prompts embed.FS
 
-// Duties are those that real agents can do so far.
-var Duties = m.PlanDuties
+// Duties are those that real agents can do: all of them.
+var Duties = slices.Concat(m.PlanDuties, m.Duties)
 
 // finishing lists the tools that end each duty's job.
 var finishing = map[m.Duty][]string{
@@ -23,6 +23,18 @@ var finishing = map[m.Duty][]string{
 	m.CheckSpec:    {"submit_spec_check"},
 	m.Analyse:      {"submit_changes"},
 	m.CheckChanges: {"submit_change_check"},
+
+	m.Design:           {"submit_plan"},
+	m.PlanReview:       {"submit_plan_review"},
+	m.Tests:            {"submit_tests"}, // with done
+	m.CheckTests:       {"submit_test_check"},
+	m.Build:            {"submit_result"},
+	m.WrongAnswers:     {"submit_wrong_answers"},
+	m.Ruling:           {"submit_ruling"},
+	m.Audit:            {"submit_verdict"},
+	m.Judge:            {"submit_verdict"},
+	m.Describe:         {"submit_description", "report_mismatch"},
+	m.CheckDescription: {"submit_verdict"},
 }
 
 // Finishes reports whether a successful call of this tool ends the job.
@@ -34,7 +46,11 @@ func Prompt(d m.Duty) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("there are no instructions for %s", d)
 	}
-	common, err := prompts.ReadFile("prompts/common.md")
+	name := "prompts/common.md"
+	if !slices.Contains(m.PlanDuties, d) {
+		name = "prompts/common_code.md"
+	}
+	common, err := prompts.ReadFile(name)
 	return strings.ReplaceAll(string(common), "{{finish}}", strings.Join(finishing[d], " or ")) + "\n" + string(own), err
 }
 
@@ -84,6 +100,17 @@ func IsFileTool(name string) bool {
 	return slices.ContainsFunc(fileTools, func(t mcp.Tool) bool { return t.Name == name })
 }
 
+var changeTools = []mcp.Tool{
+	{Name: "write_file", Description: "Write a whole file. Folders are made as needed.", Schema: shape(object{"path": text("the file"), "body": text("everything in it")})},
+	{Name: "edit_file", Description: "Replace text in a file. The old text must match exactly, and occur once unless all is set.", Schema: shape(object{
+		"path": text("the file"), "old": text("the text to replace"), "new": text("what to put there"), "all?": object{"type": "boolean"},
+	})},
+	{Name: "remove_file", Description: "Delete a file.", Schema: shape(object{"path": text("the file")})},
+}
+
+var runTool = mcp.Tool{Name: "run", Description: "Run a shell command in your folder, in a container without internet. Go and the project's modules are there, and so are the services that its tests need. It is stopped after 10 minutes.",
+	Schema: shape(object{"command": text("for bash")})}
+
 var requirement = shape(object{
 	"text":    text("one thing that must be true, in words that somebody who was not there can test"),
 	"judged?": object{"type": "boolean", "description": "true only if no test could ever check it, such as whether a text is easy to read"},
@@ -131,7 +158,93 @@ var balto = map[string]mcp.Tool{
 	})},
 }
 
+// verdict is what every checker but the auditor hands in.
+func verdict(about string) mcp.Tool {
+	return mcp.Tool{Description: about, Schema: shape(object{"pass": object{"type": "boolean"}, "reason?": text("needed if it does not pass; at most 150 words. Say what is wrong and where, so that it can be put right")})}
+}
+
+// special holds the tools that mean something else for one duty.
+var special = map[m.Duty]map[string]mcp.Tool{
+	m.Judge: {"submit_verdict": {Description: "Say whether the solution meets the requirement you were given.",
+		Schema: shape(object{"pass": object{"type": "boolean"}, "reason": text("what decides it, with the place in the code or the passage; at most 150 words")})}},
+	m.CheckDescription: {"submit_verdict": verdict("Say whether every claim in the description is true.")},
+	m.Audit: {"submit_tests": {Description: "Hand in your own tests. The first time, hand in your blind tests, at least one for each requirement that can be tested. They are then locked, and you may ask for the solution. After that you may hand in more, aimed at whatever looks weak. Each must be a function in a _test.go file that you wrote. The server runs them.",
+		Schema: shape(object{"tests": list(shape(object{
+			"requirement": number("the requirement it tests"), "file": text("the _test.go file"), "test": text("the name of the function"),
+			"stays_true?": object{"type": "boolean", "description": "true if it guards something that already works, and so passes before the feature exists"},
+		}), "")})}},
+}
+
+func init() {
+	add := func(name string, t mcp.Tool) { balto[name] = t }
+	add("submit_plan", mcp.Tool{Description: "Hand in the plan. The empty functions are taken from your folder. The code must compile.", Schema: shape(object{
+		"interface":    text("the Go declarations that others will build and test against, with a comment on each that says exactly what it does, and any behaviour that can be seen from outside, such as commands and messages"),
+		"approach":     text("how to build it: the files and functions to change, and in which order. Only the builder sees this"),
+		"constraints?": text("what the builder must not do, or must keep in mind"),
+	})})
+	add("submit_plan_review", verdict("Accept the plan, or send it back."))
+	add("submit_tests", mcp.Tool{Description: "Hand in tests from your folder. Hand in the examples first, then the hidden tests. Set done with the last ones. Each must compile against the empty functions, and fail there.", Schema: shape(object{
+		"tests": list(shape(object{
+			"requirement": number("the requirement it tests"),
+			"kind":        object{"type": "string", "enum": []string{"example", "hidden"}, "description": "the builder sees examples, and they become part of the project. It never sees hidden tests"},
+			"file":        text("the _test.go file. Keep examples and hidden tests in different files"),
+			"test":        text("the name of the function"),
+			"stays_true?": object{"type": "boolean", "description": "true if it guards something that already works, and so passes before the feature exists"},
+		}), ""),
+		"done?": object{"type": "boolean", "description": "true if no more tests will follow"},
+	})})
+	add("submit_test_check", mcp.Tool{Description: "Finish the check. Name every test that must be set aside; an empty list accepts them all.", Schema: shape(object{
+		"set_aside": list(shape(object{"test": number("its id"), "reason": text("what it expects that the spec and the interface do not say; at most 150 words")}), ""),
+	})})
+	add("submit_result", mcp.Tool{Description: "Hand in your work: everything you changed in your folder. It must compile and be formatted with gofmt.", Schema: shape(object{})})
+	add("submit_break", mcp.Tool{Description: "Keep the change that is in your folder now as one way to break a requirement. Your folder is then put back as it was.", Schema: shape(object{
+		"requirement": number("the requirement it breaks"),
+		"why":         text("what goes wrong, in a sentence"),
+		"proof_file":  text("a new _test.go file that you wrote"),
+		"proof_test":  text("a test in it that passes on the working solution, and fails with your change"),
+	})})
+	add("submit_wrong_answers", mcp.Tool{Description: "Finish, and hand in all the changes you kept. There must be at least one for each requirement that can be tested.", Schema: shape(object{})})
+	add("submit_ruling", mcp.Tool{Description: "Rule on every test you were given.", Schema: shape(object{
+		"rulings": list(shape(object{
+			"test":   number("its id"),
+			"fault":  object{"type": "string", "enum": []string{"test", "impl"}, "description": "test if the test is wrong, impl if the solution is"},
+			"quote":  text("the exact words of the spec that decide it, copied letter by letter"),
+			"reason": text("at most 200 words"),
+		}), ""),
+	})})
+	add("get_solution", mcp.Tool{Description: "Get the solution, QA's tests, open objections, and how your own tests went. The solution is put in your folder. Call it again while own_tests_running is true.", Schema: shape(object{})})
+	add("submit_verdict", mcp.Tool{Description: "Finish the audit. A pass must prove every requirement. A failure needs an objection, or one of your own tests that the solution fails.", Schema: shape(object{
+		"pass":    object{"type": "boolean"},
+		"reason?": text("a summary; at most 150 words"),
+		"evidence?": list(shape(object{
+			"requirement": number("the requirement"),
+			"tests?":      list(object{"type": "integer"}, "ids of tests that passed on this solution and prove it"),
+			"judgement?":  text("for a requirement that no test can check: why it is met"),
+		}), "one for each requirement, if it passes"),
+		"objections?": list(text("something that is wrong, and where; at most 150 words"), "if it fails for more than a failing test"),
+		"closes?":     list(shape(object{"objection": number("its id"), "evidence": text("what shows that it has been dealt with")}), "open objections that no longer hold"),
+	})})
+	add("submit_description", mcp.Tool{Description: "Hand in the description.", Schema: shape(object{
+		"summary": text("at most 30 words: what this is"), "body": text("at most 250 words: what it does, how to use it, its limits, and anything surprising"),
+	})})
+	add("report_mismatch", mcp.Tool{Description: "Instead of a description: report that a name or comment in the solution says something that the code does not do. The work then goes back to the builder.", Schema: shape(object{
+		"reason": text("which name or comment, where, and what the code really does; at most 150 words"),
+	})})
+}
+
 var toolsFor = map[m.Duty][]string{
+	m.Design:           {"get_piece", "submit_plan", "+change", "+run"},
+	m.PlanReview:       {"get_piece", "submit_plan_review"},
+	m.Tests:            {"get_piece", "submit_tests", "+change", "+run"},
+	m.CheckTests:       {"get_piece", "submit_test_check"},
+	m.Build:            {"get_piece", "submit_result", "+change", "+run"},
+	m.WrongAnswers:     {"get_piece", "submit_break", "submit_wrong_answers", "+change", "+run"},
+	m.Ruling:           {"get_piece", "submit_ruling", "+run"},
+	m.Audit:            {"get_piece", "submit_tests", "get_solution", "submit_verdict", "+change", "+run"},
+	m.Judge:            {"get_piece", "submit_verdict", "+run"},
+	m.Describe:         {"get_piece", "submit_description", "report_mismatch"},
+	m.CheckDescription: {"get_piece", "submit_verdict", "+run"},
+
 	m.Plan:         {"get_piece", "get_project", "update_spec", "send_message", "say_ready"},
 	m.CheckSpec:    {"get_piece", "submit_spec_check"},
 	m.Analyse:      {"get_piece", "get_project", "submit_changes"},
@@ -142,7 +255,18 @@ var toolsFor = map[m.Duty][]string{
 func Tools(d m.Duty) []mcp.Tool {
 	var all []mcp.Tool
 	for _, name := range toolsFor[d] {
-		t := balto[name]
+		switch name {
+		case "+change":
+			all = append(all, changeTools...)
+			continue
+		case "+run":
+			all = append(all, runTool)
+			continue
+		}
+		t, ok := special[d][name]
+		if !ok {
+			t = balto[name]
+		}
 		t.Name = name
 		all = append(all, t)
 	}

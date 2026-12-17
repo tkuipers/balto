@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"balto/internal/agent"
+	"balto/internal/bench"
 	"balto/internal/box"
 	"balto/internal/mcp"
 	"balto/internal/server"
@@ -29,6 +30,7 @@ import (
 type Adapter struct {
 	Program string  // default: claude
 	Self    string  // the balto program, which carries tool calls from Claude Code to here
+	Owner   string  // marks the containers it starts
 	Dir     string  // for transcripts and jobs' files
 	Effort  string  // low to max; Claude Code's own default if empty
 	Keep    float64 // how much of each usage limit to leave for Tyler, from 0 to 1
@@ -50,7 +52,10 @@ const keepTranscripts = 90 * 24 * time.Hour
 func (a *Adapter) Can() []server.Can { return []server.Can{{Kind: "go", Duties: agent.Duties}} }
 
 // Prepare makes the folders, and removes what earlier runs left behind.
-func (a *Adapter) Prepare() error {
+func (a *Adapter) Prepare(ctx context.Context) error {
+	if err := box.Clean(ctx, a.Owner); err != nil {
+		return err
+	}
 	if err := os.RemoveAll(filepath.Join(a.Dir, "jobs")); err != nil {
 		return err
 	}
@@ -96,7 +101,7 @@ func (a *Adapter) Args(job server.Job, prompt, socket string) []string {
 // environ passes on what Claude Code needs to find its login, and nothing else. API
 // keys are left out on purpose, so that it can only ever use the subscription.
 func environ() []string {
-	var env []string
+	env := []string{"MAX_MCP_OUTPUT_TOKENS=100000"} // see mcp.MaxAnswer
 	for _, k := range []string{"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR",
 		"SSL_CERT_FILE", "SSL_CERT_DIR", "NIX_SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
 		"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"} {
@@ -196,21 +201,13 @@ func (a *Adapter) Run(ctx context.Context, job server.Job, env worker.Env) (used
 		return used, outage("%v", err)
 	}
 	defer os.RemoveAll(dir)
-	files, err := box.OpenFolder(dir)
-	if err != nil {
+	desk, err := bench.Open(ctx, dir, a.Owner, job, env)
+	if ctx.Err() != nil {
+		return used, ctx.Err()
+	} else if err != nil {
 		return used, outage("%v", err)
 	}
-	defer files.Close()
-	if job.Base != "" {
-		env.Doing("fetching the code")
-		r, w := io.Pipe()
-		defer r.Close()
-		go func() { w.CloseWithError(env.Files(ctx, w)) }()
-		if err := files.Unpack(r); err != nil {
-			return used, outage("fetching the code: %v", err)
-		}
-		io.Copy(io.Discard, r)
-	}
+	defer desk.Close()
 
 	// A socket's path must be short, so it cannot live with the job.
 	private, err := os.MkdirTemp("", "balto-")
@@ -228,7 +225,14 @@ func (a *Adapter) Run(ctx context.Context, job server.Job, env worker.Env) (used
 	run, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 	finished := make(chan struct{})
-	tools := &toolbox{job: job, env: env, files: files, finished: sync.OnceFunc(func() { close(finished) })}
+	finish := sync.OnceFunc(func() { close(finished) })
+	call := func(ctx context.Context, tool string, args json.RawMessage) (string, bool) {
+		text, bad := desk.Call(ctx, tool, args)
+		if desk.Done() {
+			finish()
+		}
+		return text, bad
+	}
 	go func() {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -236,7 +240,7 @@ func (a *Adapter) Run(ctx context.Context, job server.Job, env worker.Env) (used
 		}
 		defer conn.Close()
 		context.AfterFunc(run, func() { conn.Close() })
-		mcp.Serve(run, conn, agent.Tools(job.Duty), tools.call)
+		mcp.Serve(run, conn, desk.Tools(), call)
 	}()
 	go func() { // an agent that has handed in its work has nothing more to do
 		select {
@@ -365,67 +369,6 @@ func (c *capped) Write(p []byte) (int, error) {
 	c.b.Write(p[:k])
 	c.left -= k
 	return len(p), nil
-}
-
-// toolbox answers an agent's tool calls.
-type toolbox struct {
-	job      server.Job
-	env      worker.Env
-	files    *box.Folder
-	finished func()
-}
-
-func (t *toolbox) call(ctx context.Context, tool string, args json.RawMessage) (string, bool) {
-	if agent.IsFileTool(tool) {
-		text, err := t.file(tool, args)
-		if err != nil {
-			return err.Error(), true
-		}
-		return text, false
-	}
-	if tool != "get_piece" {
-		t.env.Doing(strings.ReplaceAll(tool, "_", " "))
-	}
-	if len(args) == 0 || string(args) == "null" {
-		args = json.RawMessage("{}")
-	}
-	answer, err := t.env.Call(tool, args)
-	if err != nil {
-		return "this job is over: " + err.Error(), true
-	}
-	if !answer.OK {
-		return answer.Error.Code + ": " + answer.Error.Message, true
-	}
-	if agent.Finishes(t.job.Duty, tool) {
-		t.finished()
-		return "Done. Your job is finished. Stop now.", false
-	}
-	return string(answer.Result), false
-}
-
-func (t *toolbox) file(tool string, args json.RawMessage) (string, error) {
-	var in struct {
-		Path    string `json:"path"`
-		Pattern string `json:"pattern"`
-		Regex   string `json:"regex"`
-		From    int    `json:"from"`
-		Lines   int    `json:"lines"`
-	}
-	if len(args) > 0 {
-		if err := json.Unmarshal(args, &in); err != nil {
-			return "", err
-		}
-	}
-	switch tool {
-	case "list_files":
-		t.env.Doing("looking through the files")
-		return t.files.List(in.Path, in.Pattern)
-	case "read_file":
-		t.env.Doing("reading " + in.Path)
-		return t.files.Read(in.Path, in.From, in.Lines)
-	}
-	t.env.Doing("searching for " + in.Regex)
-	return t.files.Search(in.Regex, in.Path, in.Pattern)
 }
 
 // Bridge carries tool calls between Claude Code, which started this program, and the worker.

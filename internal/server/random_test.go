@@ -295,7 +295,7 @@ func (s *sim) look() m.State {
 	if len(want) != len(p.Snap.Live) || slices.ContainsFunc(want, func(j m.JobKey) bool { return !slices.Contains(p.Snap.Live, j) }) {
 		s.Fatalf("seed %d: a %s piece has jobs %v but needs %v", s.seed, st, p.Snap.Live, want)
 	}
-	if (runs == 1) != (m.WantRun(st) != "") {
+	if (runs == 1) != (m.WantRun(p.Snap) != "") {
 		s.Fatalf("seed %d: a %s piece has %d test runs", s.seed, st, runs)
 	}
 	if st != m.Accepted && st != m.Stuck && st != m.Withdrawn && len(want)+runs == 0 {
