@@ -176,7 +176,7 @@ A run is **planning**, **active**, **paused**, **finished** or **cancelled**. Pa
 3. **Test the tests.** Together, the tests must reject an empty answer and every wrong answer, and each test must give the same result when repeated. If they do not, QA fixes the tests or disputes the wrong answer. A test that something must *stay* true need not reject an empty answer. The server keeps a table of requirements against tests, and nothing can be accepted while a requirement has no check.
 
    **Check the tests against the spec.** Tests written from a spec often demand things it never said, and would reject good work. So before any test can reject a result, a fresh auditor run reads the spec, interface and tests, but not the solution. It sets aside each test whose expected result the spec does not settle, and QA replaces it. The auditor's own tests in step 5 are checked the same way, by another run.
-4. **Run.** The server runs the automatic checks, the examples and the hidden tests. For automatic checks and examples, impl gets the full output. For a hidden test it gets only the requirement and the kind of failure: wrong answer, crash or too slow. Repeat until all pass.
+4. **Run.** The server runs the quick check, the examples and the hidden tests. The project's other tests wait for landing. For automatic checks and examples, impl gets the full output. For a hidden test it gets only the requirement and the kind of failure: wrong answer, crash or too slow. Repeat until all pass.
 5. **Audit.** Each audit is a fresh run, in this order:
    1. **Blind tests.** The auditor sees only the spec and interface, and writes its own tests. They are locked before it sees anything else, so the code cannot bias them.
    2. **Targeted tests.** It then sees the plan, QA's tests, the solution and any open objections, and adds tests aimed at whatever looks weak.
@@ -250,7 +250,9 @@ Doubt about a model applies to every project, because the model is the same ever
 
 ### Starting a code project
 
-The project is an existing git repository or a new one. The architect drafts a build environment, which Tyler sees before signing off. Before any agent starts, the server builds the project and records the checks that already fail. If it does not build, no run starts. Existing code is trusted by that sign-off, and results that rely on it say so. Details are in R4.
+**Tyler sets nothing up.** In a repository, `balto` starts whatever is not running, makes the folder a project, and opens the screen. Balto writes no file there, and knows no programming language.
+
+An agent works out how the project is built and tested: its tools, a quick check, how to run one test, and how to run them all. The server proves this before anything relies on it. It builds the environment and runs every test on the newest commit, which must pass, and one test written to fail, which must fail. Balto keeps what was found, and works it out again when it stops being true. If the newest commit fails its own tests, Balto says so and asks Tyler, instead of blaming the work. Existing code is trusted, and results that rely on it say so. The plan is in [plans/any-project.md](plans/any-project.md).
 
 ### Dependencies
 
@@ -266,7 +268,7 @@ Code projects use one trunk. Pieces land on it continuously, with no long-lived 
 
 - **Every piece starts from the latest trunk**, in its own short-lived working copy.
 - **Only the server lands code.** Agents have no push access. Hidden and auditor tests never land.
-- **A merge queue keeps trunk working.** Each piece is brought up to date with trunk and tested again before it lands, together with the pieces it uses and those that use it. Pieces are checked in batches, and if a batch fails, only the piece that caused it goes back.
+- **A merge queue keeps trunk working.** Each piece is brought up to date with trunk, and only then are all of the project's tests run on it. Pieces land one at a time, in the order they were ready, and one that fails goes back to its builder with what failed. Checking them in batches comes later.
 - **Interface changes land beside the old version**, which is removed when nothing uses it.
 - **Wrong code is fixed forward**, at the top of the queue. If nothing uses it, it is reverted at once. If it cannot be fixed, the revert becomes a piece of its own.
 - **`last-good` marks the newest trunk commit where everything is accepted.** Deployments use it, not the tip of trunk.
