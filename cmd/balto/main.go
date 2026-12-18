@@ -27,7 +27,9 @@ import (
 )
 
 const usage = `Usage:
-  balto                                     open the screen: watch the swarm, and give it work
+  balto                                     in a repository: start what is needed, and open the screen
+  balto up                                  the same without the screen; prints the project's name
+  balto down                                stop the server and the worker that this started
   balto serve [--listen 127.0.0.1:7117]     run the server
   balto worker add NAME                     register a worker and print its token
   balto worker revoke NAME                  cancel a worker's token
@@ -81,13 +83,39 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if !term.IsTerminal(os.Stdin.Fd()) || !term.IsTerminal(os.Stdout.Fd()) {
 			return errUsage
 		}
-		return tui.Run(ctx, client.Socket(socketPath()))
+		_, note, err := up(ctx, os.Stderr)
+		if err != nil {
+			return err
+		}
+		if err := tui.Run(ctx, client.Socket(socketPath())); err != nil || note == "" {
+			return err
+		}
+		fmt.Fprintln(os.Stderr, "balto: "+note)
+		return nil
 	}
 	cmd, args := args[0], args[1:]
 	switch cmd {
+	case "up":
+		if len(args) > 0 {
+			return errUsage
+		}
+		project, note, err := up(ctx, os.Stderr)
+		if err != nil {
+			return err
+		}
+		if project == "" {
+			return errors.New(note)
+		}
+		fmt.Fprintln(out, project)
+		return nil
+	case "down":
+		if len(args) > 0 {
+			return errUsage
+		}
+		return down(out)
 	case "serve":
 		f := flag.NewFlagSet("serve", flag.ContinueOnError)
-		listen := f.String("listen", "127.0.0.1:7117", "address for workers")
+		listen := f.String("listen", listenAddr(), "address for workers")
 		if f.Parse(args) != nil || f.NArg() > 0 {
 			return errUsage
 		}

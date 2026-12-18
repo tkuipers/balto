@@ -130,6 +130,50 @@ func freePort(t *testing.T) string {
 	return l.Addr().String()
 }
 
+// In a repository, one command starts everything and makes the folder a project.
+func TestUp(t *testing.T) {
+	c := newCLI(t)
+	c.env = append(c.env, "XDG_DATA_HOME="+filepath.Join(c.dir, "data"), "BALTO_LISTEN="+freePort(t), "BALTO_WORKER_AGENT=fake")
+	in := func(dir string, args ...string) (string, error) {
+		cmd := exec.Command(c.bin, args...)
+		cmd.Env, cmd.Dir = c.env, dir
+		out, err := cmd.Output()
+		return strings.TrimSpace(string(out)), err
+	}
+	t.Cleanup(func() { in(c.dir, "down") })
+	plain := filepath.Join(c.dir, "plain")
+	repo := filepath.Join(c.dir, "words")
+	for _, dir := range []string{plain, repo} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"init", "-q", "-b", "trunk"}, {"-c", "user.name=u", "-c", "user.email=u@u", "commit", "-q", "--allow-empty", "-m", "first"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir, cmd.Env = repo, append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+	}
+	if out, err := in(plain, "up"); err == nil {
+		t.Fatalf("a folder that is no repository became a project: %s", out)
+	}
+	for range 2 { // the second time, everything is there already
+		if out, err := in(repo, "up"); err != nil || out != "words" {
+			t.Fatalf("%q %v", out, err)
+		}
+	}
+	if out := c.do("status"); strings.Count(out, ": connected") != 1 {
+		t.Fatalf("not exactly one worker: %s", out)
+	}
+	if out, err := in(repo, "down"); err != nil || !strings.Contains(out, "stopped the server") || !strings.Contains(out, "stopped the worker") {
+		t.Fatalf("%q %v", out, err)
+	}
+	if out, err := c.try("status"); err == nil {
+		t.Fatalf("still running: %s", out)
+	}
+}
+
 // The commands work as the plan shows them, while the server and the worker are
 // killed at random moments.
 func TestCommandsSurviveKills(t *testing.T) {
