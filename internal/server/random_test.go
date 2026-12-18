@@ -382,7 +382,7 @@ func (s *sim) play() m.State {
 }
 
 func TestRandomRuns(t *testing.T) {
-	total, first := 200, uint64(0)
+	total, first := 24, uint64(0) // many more with BALTO_RANDOM_RUNS
 	if v := os.Getenv("BALTO_RANDOM_RUNS"); v != "" {
 		total, _ = strconv.Atoi(v)
 	}
@@ -395,7 +395,7 @@ func TestRandomRuns(t *testing.T) {
 	t.Run("lanes", func(t *testing.T) {
 		for lane := range min(lanes, total) {
 			t.Run(fmt.Sprint(lane), func(t *testing.T) {
-				t.Parallel()
+				together(t)
 				r := newRig(t)
 				var workers []*simWorker
 				for i := range 3 {

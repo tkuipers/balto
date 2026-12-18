@@ -227,10 +227,34 @@ func TestHangingAgent(t *testing.T) {
 
 // The server crashes just before, then just after, the first commit, the second, and so on.
 func TestCrashAtEveryCommit(t *testing.T) {
+	if !pgtest.Thorough() {
+		t.Skip("slow; TestCrashAtSomeCommits covers a sample. Set BALTO_THOROUGH for all of them")
+	}
 	crashAtEveryCommit(t, 4, spec, &worker.Fake{}, func(h *host, d server.PieceDetail) string {
 		return once(d, "created", "plan_submitted", "plan_approved", "tests_submitted", "wrong_answers_submitted",
 			"result_submitted", "testing_passed", "audit_passed", "description_submitted", "description_approved", "landing_passed")
 	})
+}
+
+// A sample of them, for every change: one crash in each part of the loop.
+func TestCrashAtSomeCommits(t *testing.T) {
+	check := func(h *host, d server.PieceDetail) string {
+		return once(d, "created", "plan_submitted", "plan_approved", "tests_submitted", "result_submitted", "testing_passed", "audit_passed", "description_approved", "landing_passed")
+	}
+	for _, stage := range []string{"before", "after"} {
+		for _, n := range []int64{1, 4, 8, 13, 19} {
+			t.Run(fmt.Sprint(stage, " ", n), func(t *testing.T) {
+				t.Parallel()
+				quiet := map[string]bool{"heartbeat": true, "sweep": true, "piece": true, "recover": true}
+				var count atomic.Int64
+				if crashed, where := crashRun(t, spec, &worker.Fake{}, check, func(st, name string) bool {
+					return st == stage && !quiet[name] && count.Add(1) == n
+				}); !crashed {
+					t.Fatalf("never crashed at %v", where)
+				}
+			})
+		}
+	}
 }
 
 // The same, for a goal that is split in three: at the commits that approve the
@@ -254,7 +278,7 @@ func TestCrashAtEveryCommitWhileSplitting(t *testing.T) {
 		}
 		return ""
 	}
-	if os.Getenv("BALTO_RANDOM_RUNS") != "" {
+	if pgtest.Thorough() {
 		crashAtEveryCommit(t, 2, splitSpec, fake, check)
 		return
 	}

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,11 +24,25 @@ type cli struct {
 	env      []string
 }
 
+// built builds the program once for all tests, with the race detector.
+var built = sync.OnceValues(func() (string, error) {
+	dir, err := os.MkdirTemp("", "balto-bin")
+	if err != nil {
+		return "", err
+	}
+	bin := filepath.Join(dir, "balto")
+	if out, err := exec.Command("go", "build", "-race", "-o", bin, ".").CombinedOutput(); err != nil {
+		return "", fmt.Errorf("%v %s", err, out)
+	}
+	return bin, nil
+})
+
 func newCLI(t *testing.T) *cli {
+	t.Parallel() // each has a database, a socket and ports of its own
 	c := &cli{T: t, dir: t.TempDir()}
-	c.bin = filepath.Join(c.dir, "balto")
-	if out, err := exec.Command("go", "build", "-race", "-o", c.bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("%v %s", err, out)
+	var err error
+	if c.bin, err = built(); err != nil {
+		t.Fatal(err)
 	}
 	// A socket's path must be short, and t.TempDir is not.
 	sock, err := os.MkdirTemp("", "balto")
@@ -118,8 +133,8 @@ func freePort(t *testing.T) string {
 // The commands work as the plan shows them, while the server and the worker are
 // killed at random moments.
 func TestCommandsSurviveKills(t *testing.T) {
-	kills := 10
-	if os.Getenv("BALTO_RANDOM_RUNS") != "" {
+	kills := 3
+	if pgtest.Thorough() {
 		kills = 50
 	}
 	c := newCLI(t)

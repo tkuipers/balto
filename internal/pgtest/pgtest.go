@@ -65,10 +65,58 @@ func NeedsDocker(t testing.TB) {
 	}
 }
 
-// URL creates an empty database and removes it when the test ends.
+// template is a migrated database that every test's own is copied from, which is
+// far quicker than migrating each. Its name changes with the migrations.
+var template = sync.OnceValues(func() (string, error) {
+	b, err := base()
+	if err != nil {
+		return "", err
+	}
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, b)
+	if err != nil {
+		return "", err
+	}
+	defer c.Close(ctx)
+	name := "template_" + store.Version()
+	// Packages are tested at the same time, so only one of them may make it.
+	if _, err := c.Exec(ctx, "select pg_advisory_lock(7117003)"); err != nil {
+		return "", err
+	}
+	var ready bool
+	if err := c.QueryRow(ctx, "select exists (select from pg_database where datname = $1 and datistemplate)", name).Scan(&ready); err != nil || ready {
+		return name, err
+	}
+	if _, err := c.Exec(ctx, "drop database if exists "+name+" with (force)"); err != nil {
+		return "", err
+	}
+	if _, err := c.Exec(ctx, "create database "+name); err != nil {
+		return "", err
+	}
+	u, _ := url.Parse(b)
+	u.Path = "/" + name
+	db, err := store.Open(ctx, u.String())
+	if err != nil {
+		return "", err
+	}
+	err = db.Migrate(ctx)
+	db.Close()
+	if err != nil {
+		return "", err
+	}
+	// Only a finished one is marked, so that a half-made one is never copied.
+	_, err = c.Exec(ctx, "alter database "+name+" is_template true")
+	return name, err
+})
+
+// URL creates a migrated database and removes it when the test ends.
 func URL(t testing.TB) string {
 	t.Helper()
 	b, err := base()
+	if err != nil {
+		t.Fatal(err)
+	}
+	from, err := template()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +127,7 @@ func URL(t testing.TB) string {
 	}
 	defer c.Close(ctx)
 	name := "t_" + strings.ToLower(rand.Text())
-	if _, err := c.Exec(ctx, "create database "+name); err != nil {
+	if _, err := c.Exec(ctx, "create database "+name+" template "+from); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -103,8 +151,11 @@ func DB(t testing.TB) (*store.DB, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(db.Close)
-	if err := db.Migrate(context.Background()); err != nil {
-		t.Fatal(err)
-	}
 	return db, u
+}
+
+// Thorough reports whether the slow sweeps were asked for: every crash point, many
+// random runs, many kills. They are for before a release, not for every change.
+func Thorough() bool {
+	return os.Getenv("BALTO_THOROUGH") != "" || os.Getenv("BALTO_RANDOM_RUNS") != ""
 }

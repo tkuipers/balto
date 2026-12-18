@@ -45,7 +45,19 @@ type rig struct {
 	calls int
 }
 
+// together lets a test run beside the others. Each has a database and a clock of
+// its own, so nothing is shared.
+func together(t *testing.T) {
+	if _, already := parallel.LoadOrStore(t, true); !already {
+		t.Cleanup(func() { parallel.Delete(t) })
+		t.Parallel()
+	}
+}
+
+var parallel sync.Map
+
 func newRig(t *testing.T) *rig {
+	together(t)
 	db, _ := pgtest.DB(t)
 	r := &rig{T: t, db: db, clock: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)}
 	r.restart()

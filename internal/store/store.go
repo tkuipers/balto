@@ -3,6 +3,7 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"embed"
 	"errors"
 	"fmt"
@@ -37,6 +38,18 @@ type DB struct {
 	// Hook lets a test crash the server around a commit. stage is "before" or "after".
 	Hook    func(stage, name string) error
 	crashed atomic.Bool
+}
+
+// Version names the migrations as they are now. It changes whenever one of them does.
+func Version() string {
+	h := sha256.New()
+	files, _ := fs.Glob(migrations, "migrations/*.sql")
+	for _, f := range files {
+		b, _ := migrations.ReadFile(f)
+		fmt.Fprintf(h, "%s %d\n", f, len(b))
+		h.Write(b)
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))[:16]
 }
 
 func Open(ctx context.Context, url string) (*DB, error) {

@@ -2,6 +2,7 @@ package machine
 
 import (
 	"math/rand/v2"
+	"os"
 	"reflect"
 	"slices"
 	"testing"
@@ -288,7 +289,11 @@ func possible(s Snapshot) []Event {
 }
 
 func TestAlwaysEnds(t *testing.T) {
-	for seed := range uint64(4000) {
+	seeds := uint64(400)
+	if os.Getenv("BALTO_THOROUGH") != "" {
+		seeds = 4000
+	}
+	for seed := range seeds {
 		r := rand.New(rand.NewPCG(seed, 1))
 		s := Snapshot{Judged: []int{2}, Late: seed%2 == 1}
 		for step := 0; ; step++ {
