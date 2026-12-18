@@ -174,7 +174,7 @@ func (k *Kind) checkout(ctx context.Context, g kind.Ground, solution json.RawMes
 	return
 }
 
-// how long a set of new tests may take (starting value).
+// how long a set of new tests may take, each time they are run (starting value).
 const newTests = 5 * time.Minute
 
 func (k *Kind) Run(ctx context.Context, g kind.Ground, solution json.RawMessage, tests []json.RawMessage, repeats int) ([][]kind.Outcome, error) {
@@ -216,7 +216,8 @@ func (k *Kind) runSet(ctx context.Context, g kind.Ground, solution json.RawMessa
 	}
 	defer c.Close()
 	args := append([]string{"-count", fmt.Sprint(repeats), "-run", "^(" + strings.Join(slices.Sorted(maps.Keys(names)), "|") + ")$"}, conf.Flags...)
-	r, err := Test(ctx, c, newTests, append(args, slices.Sorted(maps.Keys(dirs))...)...)
+	// Repeating them takes that many times as long.
+	r, err := Test(ctx, c, newTests*time.Duration(max(repeats, 1)), append(args, slices.Sorted(maps.Keys(dirs))...)...)
 	if err != nil {
 		return err
 	}
