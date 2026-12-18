@@ -412,11 +412,16 @@ print ` + okResult
 
 	u, err := s.Usage(ctx)
 	must(err)
-	for end := time.Now().Add(20 * time.Second); len(u.Lines) > 0 && u.Lines[0].CostUSD == 0 && time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+	// Every run of an agent costs 0.25 here. How often the setup agent has run by now
+	// depends on how busy the machine is, so each line is checked against its own count.
+	billed := func() bool {
+		return len(u.Lines) >= 2 && !slices.ContainsFunc(u.Lines, func(l server.UsageLine) bool { return l.CostUSD != 0.25*float64(l.Times) })
+	}
+	for end := time.Now().Add(20 * time.Second); !billed() && time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
 		u, err = s.Usage(ctx) // the bill comes when the agent has stopped, just after its work
 		must(err)
 	}
-	if len(u.Lines) < 2 || u.Lines[0].CostUSD != 0.25 || len(u.Limits) != 1 || u.Limits[0].Used["five_hour"] != 0.2 {
+	if !billed() || len(u.Limits) != 1 || u.Limits[0].Used["five_hour"] != 0.2 {
 		t.Fatalf("%+v", u)
 	}
 	goal, err := s.Piece(ctx, c.Piece+1)

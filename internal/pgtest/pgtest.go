@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -26,7 +27,12 @@ var base = sync.OnceValues(func() (string, error) {
 		return u, nil
 	}
 	// Packages are tested in parallel, so losing the race to create it is fine.
-	exec.Command("docker", "run", "-d", "--name", container, "-p", "127.0.0.1::5432",
+	// Tests talk to it through a socket file where they can: thousands of small
+	// queries cost far more over the container's network.
+	socket := filepath.Join(os.TempDir(), container)
+	os.MkdirAll(socket, 0o777)
+	os.Chmod(socket, 0o777) // the database's user in the container writes here
+	exec.Command("docker", "run", "-d", "--name", container, "-p", "127.0.0.1::5432", "-v", socket+":/var/run/postgresql",
 		"-e", "POSTGRES_HOST_AUTH_METHOD=trust", "--tmpfs", "/var/lib/postgresql", "--shm-size=256m",
 		"postgres:18", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off",
 		"-c", "max_connections=400").Run()
@@ -39,16 +45,29 @@ var base = sync.OnceValues(func() (string, error) {
 			out, err = exec.Command("docker", "port", container, "5432/tcp").Output()
 		}
 		if err == nil {
-			u := "postgres://postgres@" + strings.TrimSpace(strings.Split(string(out), "\n")[0]) + "/postgres"
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			c, err2 := pgx.Connect(ctx, u)
-			if err2 == nil {
-				c.Close(ctx)
-				cancel()
-				return u, nil
+			// While the image sets itself up it answers on the socket only, and then
+			// starts again, so the database is ready when it answers on the network.
+			try := []string{"postgres://postgres@" + strings.TrimSpace(strings.Split(string(out), "\n")[0]) + "/postgres"}
+			if runtime.GOOS == "linux" {
+				try = append(try, "postgres://postgres@/postgres?host="+url.QueryEscape(socket))
 			}
-			cancel()
-			err = err2
+			var works string
+			for _, u := range try {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				c, err2 := pgx.Connect(ctx, u)
+				cancel()
+				if err2 != nil {
+					if works == "" {
+						err = err2
+					}
+					break
+				}
+				c.Close(context.Background())
+				works = u
+			}
+			if works != "" {
+				return works, nil
+			}
 		}
 		last = err
 		time.Sleep(500 * time.Millisecond)
@@ -141,7 +160,9 @@ func URL(t testing.TB) string {
 	u.Path = "/" + name
 	// Every connection to a new database starts cold, which costs the database far
 	// more than the queries do. A test needs few.
-	u.RawQuery = "pool_max_conns=4"
+	q := u.Query()
+	q.Set("pool_max_conns", "4")
+	u.RawQuery = q.Encode()
 	return u.String()
 }
 

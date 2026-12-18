@@ -108,6 +108,11 @@ var errIdle = errors.New("no test run is waiting")
 // piece at a time, in the order they became ready. One server claims one run at a
 // time, so what another claim has just taken is always seen.
 func (s *Server) claimRun(ctx context.Context) (*work, error) {
+	// Most of the time nothing waits, and finding that out needs no transaction.
+	var waiting bool
+	if err := s.db.Pool.QueryRow(ctx, "select exists (select from test_runs where status = 'queued' or (status = 'running' and lease_until <= $1))", s.now()).Scan(&waiting); err != nil || !waiting {
+		return nil, err
+	}
 	s.claiming.Lock()
 	defer s.claiming.Unlock()
 	var w *work

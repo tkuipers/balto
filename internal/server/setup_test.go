@@ -358,6 +358,7 @@ func (c *codeRig) reachLanding(goals ...int64) {
 // Changed inputs, or a trunk that fails its own tests, lead to a new setup, which
 // the landing waits for. Nobody is charged for either.
 func TestLandingWaitsForNewSetup(t *testing.T) {
+	together(t) // or everything after it waits for these
 	for _, why := range []string{"inputs", "trunk", "image"} {
 		t.Run(why, func(t *testing.T) {
 			c := newCodeRig(t)

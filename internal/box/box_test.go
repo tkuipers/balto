@@ -115,13 +115,20 @@ func TestLongOutput(t *testing.T) {
 	}
 }
 
+// listen answers every connection on port 5432 with what the service was given in ANSWER.
+const listen = `$s = IO::Socket::INET->new(LocalPort => 5432, Listen => 5, ReuseAddr => 1) or die $!;
+while ($c = $s->accept) { print $c "$ENV{ANSWER}\n"; close $c }`
+
 // A service can be reached by name, and still nothing beyond it. One job cannot reach another's.
 func TestServices(t *testing.T) {
 	pgtest.NeedsDocker(t)
 	t.Parallel()
-	db := Service{Name: "db", Image: image, Env: map[string]string{"POSTGRES_HOST_AUTH_METHOD": "trust"}, Ready: []string{"pg_isready", "-h", "127.0.0.1"}}
+	// A real database would take seconds to set itself up; anything that listens will do.
+	db := Service{Name: "db", Image: image, Env: map[string]string{"ANSWER": "42"},
+		Args:  []string{"perl", "-MIO::Socket::INET", "-e", listen},
+		Ready: []string{"bash", "-c", "echo > /dev/tcp/127.0.0.1/5432"}}
 	c := start(t, Spec{Services: []Service{db}})
-	if r := sh(t, c, "psql -h db -U postgres -Atc 'select 41+1'"); !strings.Contains(r.Output, "42") {
+	if r := sh(t, c, "timeout 5 bash -c 'cat < /dev/tcp/db/5432'"); !strings.Contains(r.Output, "42") {
 		t.Fatalf("%+v", r)
 	}
 	if r := sh(t, c, "timeout 3 bash -c 'echo > /dev/tcp/1.1.1.1/443'"); r.Exit == 0 {
@@ -141,7 +148,7 @@ func TestClean(t *testing.T) {
 	pgtest.NeedsDocker(t)
 	t.Parallel()
 	owner := "box-test-clean-" + filepath.Base(t.TempDir())
-	mine := start(t, Spec{Owner: owner, Services: []Service{{Name: "db", Image: image, Env: map[string]string{"POSTGRES_HOST_AUTH_METHOD": "trust"}}}})
+	mine := start(t, Spec{Owner: owner, Services: []Service{{Name: "db", Image: image, Args: []string{"sleep", "infinity"}}}})
 	other := start(t, Spec{Owner: owner + "x"})
 	if err := Clean(ctx, owner); err != nil {
 		t.Fatal(err)

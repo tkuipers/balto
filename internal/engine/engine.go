@@ -74,17 +74,35 @@ func Lock(ctx context.Context, tx pgx.Tx, id int64, whole bool) (*Piece, error) 
 			&p.Parent, &p.Depth); err != nil {
 		return nil, err
 	}
-	if err := tx.QueryRow(ctx, `select exists (select from piece_after a join pieces b on b.id = a.after_id where a.piece_id = $1 and b.state <> 'accepted'),
-			exists (select from pieces where parent_id = $1 and state <> 'withdrawn')`, id).Scan(&s.Blocked, &p.Finishing); err != nil {
+	// The rest is asked in one trip to the database.
+	rest := &pgx.Batch{}
+	rest.Queue(`select exists (select from piece_after a join pieces b on b.id = a.after_id where a.piece_id = $1 and b.state <> 'accepted'),
+			exists (select from pieces where parent_id = $1 and state <> 'withdrawn')`, id)
+	rest.Queue(`select s.id, coalesce((select array_agg(number order by number) from requirements
+			where spec_id = s.id and judged), '{}')
+		from specs s where piece_id = $1 order by version desc limit 1`, id)
+	rest.Queue(`select duty, slot from jobs where piece_id = $1 and status in ('ready', 'leased')
+		order by id for no key update`, id)
+	answers := tx.SendBatch(ctx, rest)
+	defer answers.Close()
+	if err := answers.QueryRow().Scan(&s.Blocked, &p.Finishing); err != nil {
 		return nil, err
 	}
 	s.Have.Plan, s.Have.Tests, s.Have.Wrong = p.PlanID != nil, p.TestsAttempt != nil, p.WrongAttempt != nil
 	s.Have.Result, s.Have.Desc = p.ResultID != nil, p.DescID != nil
 	s.Have.Audit, s.Have.Changes = p.AuditAttempt != nil, p.ChangesID != nil
 	s.Late, s.Setup = p.Work != "toy", p.Kind == "setup"
-	if err := tx.QueryRow(ctx, `select s.id, coalesce((select array_agg(number order by number) from requirements
-			where spec_id = s.id and judged), '{}')
-		from specs s where piece_id = $1 order by version desc limit 1`, id).Scan(&p.SpecID, &s.Judged); err != nil && !(p.Kind == "plan" && errors.Is(err, pgx.ErrNoRows)) {
+	if err := answers.QueryRow().Scan(&p.SpecID, &s.Judged); err != nil && !(p.Kind == "plan" && errors.Is(err, pgx.ErrNoRows)) {
+		return nil, err
+	}
+	rows, err := answers.Query()
+	if err != nil {
+		return nil, err
+	}
+	if s.Live, err = pgx.CollectRows(rows, pgx.RowToStructByPos[m.JobKey]); err != nil {
+		return nil, err
+	}
+	if err := answers.Close(); err != nil {
 		return nil, err
 	}
 	if p.Kind == "plan" {
@@ -95,13 +113,7 @@ func Lock(ctx context.Context, tx pgx.Tx, id int64, whole bool) (*Piece, error) 
 			return nil, err
 		}
 	}
-	rows, err := tx.Query(ctx, `select duty, slot from jobs where piece_id = $1 and status in ('ready', 'leased')
-		order by id for no key update`, id)
-	if err != nil {
-		return nil, err
-	}
-	s.Live, err = pgx.CollectRows(rows, pgx.RowToStructByPos[m.JobKey])
-	return p, err
+	return p, nil
 }
 
 // Change is an event together with what the database needs to record about it.

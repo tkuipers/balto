@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -148,21 +149,21 @@ func (d *DB) Tx(ctx context.Context, name string, fn func(pgx.Tx) error) error {
 	if d.crashed.Load() {
 		return ErrCrashed
 	}
-	err := pgx.BeginFunc(ctx, d.Pool, func(tx pgx.Tx) error {
-		if d.epoch != 0 {
-			var now int64
-			if err := tx.QueryRow(ctx, "select epoch from server_epoch for share").Scan(&now); err != nil {
-				return err
-			}
-			if now != d.epoch {
-				return ErrReplaced
-			}
-		}
+	var opts pgx.TxOptions
+	if d.epoch != 0 {
+		// One message begins the transaction and makes sure that this is still the server.
+		opts.BeginQuery = fmt.Sprintf("begin; select fenced(%d)", d.epoch)
+	}
+	err := pgx.BeginTxFunc(ctx, d.Pool, opts, func(tx pgx.Tx) error {
 		if err := fn(tx); err != nil {
 			return err
 		}
 		return d.hook("before", name)
 	})
+	var refused *pgconn.PgError
+	if errors.As(err, &refused) && refused.Code == "BT001" {
+		return ErrReplaced
+	}
 	if err != nil {
 		return err
 	}

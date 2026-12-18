@@ -74,8 +74,9 @@ Then sign it off, and watch. Plan something for the same project again to add to
 ## Tests
 
 ```
-go test -race -p 4 ./...                               # needs Docker; about 40 seconds of it without
-BALTO_THOROUGH=1 go test ./...                         # the slow sweeps too
+go test ./...                                          # for every change: under 20 seconds; needs Docker
+BALTO_THOROUGH=1 go test -p 2 ./...                    # before a release: whole runs in real containers, and every slow sweep
+go test -race -p 4 ./...                               # the quick ones again, looking for races
 BALTO_RANDOM_RUNS=10000 go test -parallel 24 -timeout 90m -run TestRandomRuns ./internal/server
 BALTO_RANDOM_SEED=123 go test -run TestRandomRuns ./internal/server   # repeat one failing run
 ```

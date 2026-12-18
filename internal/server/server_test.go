@@ -393,16 +393,20 @@ func TestStuckAndRetry(t *testing.T) {
 
 func TestClaimsAreNeverShared(t *testing.T) {
 	r := newRig(t)
-	for range 200 {
+	runs, workers, tries := 40, 10, 12
+	if pgtest.Thorough() {
+		runs, workers, tries = 200, 20, 200
+	}
+	for range runs {
 		r.start(spec)
 	}
 	seen := sync.Map{}
 	var wg sync.WaitGroup
 	var n [20]int
-	for i := range 20 {
+	for i := range workers {
 		w := r.connect(fmt.Sprint("w", i), cheapA)
 		wg.Go(func() {
-			for range 200 {
+			for range tries {
 				jobs, err := r.Claim(ctx, w, 3)
 				if err != nil {
 					t.Error(err)
@@ -422,8 +426,8 @@ func TestClaimsAreNeverShared(t *testing.T) {
 	for _, x := range n {
 		total += x
 	}
-	if total != 200 {
-		t.Fatalf("%d of 200 jobs were claimed", total)
+	if total != runs {
+		t.Fatalf("%d of %d jobs were claimed", total, runs)
 	}
 }
 
@@ -577,6 +581,7 @@ func TestWaitsForABetterChecker(t *testing.T) {
 }
 
 func TestToolsPerDuty(t *testing.T) {
+	together(t) // or everything after it waits for these
 	all := []string{"get_piece", "submit_plan", "submit_plan_review", "submit_tests", "submit_wrong_answers", "run_examples",
 		"submit_result", "get_solution", "submit_verdict", "submit_description", "report_mismatch", "submit_test_check", "submit_ruling"}
 	allowed := map[m.Duty]string{
@@ -590,21 +595,23 @@ func TestToolsPerDuty(t *testing.T) {
 		if d == m.Setup {
 			continue // only code is set up; see setup_test.go
 		}
-		r := newRig(t)
-		w := r.connect("w", cheapA, strongB)
-		_, piece := r.start(spec)
-		if d == m.Ruling {
-			r.reach(w, piece, m.Arbitration, map[m.Duty]string{m.Build: worker.DoBad})
-		}
-		j := r.until(w, d)
-		for _, tool := range all {
-			a := r.tool(w, j, tool, map[string]any{"nonsense": 1})
-			notAllowed := !a.OK && a.Error.Code == "not_allowed"
-			if want := slices.Contains(strings.Fields(allowed[d]), tool); want == notAllowed {
-				t.Errorf("%s calling %s: %+v", d, tool, a.Error)
+		t.Run(string(d), func(t *testing.T) {
+			r := newRig(t)
+			w := r.connect("w", cheapA, strongB)
+			_, piece := r.start(spec)
+			if d == m.Ruling {
+				r.reach(w, piece, m.Arbitration, map[m.Duty]string{m.Build: worker.DoBad})
 			}
-		}
-		r.refused(r.tool(w, j, "dispute", nil), "not_available_yet")
+			j := r.until(w, d)
+			for _, tool := range all {
+				a := r.tool(w, j, tool, map[string]any{"nonsense": 1})
+				notAllowed := !a.OK && a.Error.Code == "not_allowed"
+				if want := slices.Contains(strings.Fields(allowed[d]), tool); want == notAllowed {
+					t.Errorf("%s calling %s: %+v", d, tool, a.Error)
+				}
+			}
+			r.refused(r.tool(w, j, "dispute", nil), "not_available_yet")
+		})
 	}
 }
 

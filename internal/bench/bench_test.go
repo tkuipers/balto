@@ -481,9 +481,7 @@ func TestAllTheWay(t *testing.T) {
 	t.Parallel()
 	for name, l := range map[string]lang{"go": goLang, "shell": shLang} {
 		t.Run(name, func(t *testing.T) {
-			if name != "shell" { // one way through is tried every time
-				thorough(t)
-			}
+			thorough(t)
 			t.Parallel()
 			h := open(t, l, nil)
 			d := h.wait(m.Accepted)

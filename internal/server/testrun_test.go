@@ -12,6 +12,7 @@ import (
 
 // A test run that was cancelled, or taken over because it took too long, must change nothing when it ends.
 func TestLateTestRuns(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, _ := pgtest.DB(t)
 	clock := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
