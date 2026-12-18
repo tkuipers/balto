@@ -1015,6 +1015,8 @@ var events = map[m.Kind]string{
 	m.LandingPassed: "it landed", m.LandingFailed: "the last check before landing failed", m.JobFailed: "an agent ended without an answer", m.JobLost: "a worker was lost; the job goes to another",
 	m.RunCancelled: "it was cancelled", m.Retried: "you let it try again", m.SpecChanged: "the spec changed",
 	m.PiecesAccepted: "all of its pieces landed, so it is planned again", m.Unblocked: "what it waits for has landed", m.NotWanted: "its parent no longer needs it",
+	m.RecipeSubmitted: "a way to build and test the project was handed in", m.RecipeProved: "the server built the project and ran every test that way",
+	m.RecipeRefused: "the server tried that way, and it does not work", m.ProjectBroken: "the project fails its own tests, and needs you",
 }
 
 func (x *Model) drawRead(c *canvas) {

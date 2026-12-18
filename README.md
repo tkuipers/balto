@@ -4,7 +4,7 @@ An autonomous agent swarm harness. It takes a goal of any size, splits it into p
 
 Named after the sled dog of the 1925 serum run.
 
-Status: stage 2a, with splitting. Real agents plan, build, test and audit features in a Go repository, and land them on `main`. An architect may split a piece that is too large for one agent; each smaller piece lands by itself, and the larger one is then finished on top of them. The design is in [docs/design.md](docs/design.md).
+Status: stage 2a, with splitting, on any project. Real agents plan, build, test and audit features in a Git repository in any language, and land them on `main`. An architect may split a piece that is too large for one agent; each smaller piece lands by itself, and the larger one is then finished on top of them. The design is in [docs/design.md](docs/design.md).
 
 ## Give it work
 
@@ -31,6 +31,10 @@ export BALTO_WORKER_TOKEN=$(./balto worker add laptop)
 `./balto` opens the screen. Press `n`, name a project and its folder, and then type what you want, paste a spec, or give a file with `@path`. A planner settles what is unclear with you, and `ctrl+s` signs the spec off. The swarm does the rest, and says so at the top if it needs you. `?` shows the keys. Closing the screen stops nothing.
 
 The planner reads the newest commit on `main`, not uncommitted changes. Finished work lands straight on `main` of that folder. Every screen has a plain command too: `./balto help`.
+
+There is nothing to set up in the project, and Balto adds no file to it. While you talk to the planner about a project for the first time, an agent works out how it is built and tested: a Dockerfile for its tools and dependencies, a quick check, how to run one test and all of them. The server builds that itself and runs every test on the newest commit, and a test that must fail, before anything is built on it. It is kept in Balto's database, and worked out again when the files that the environment is built from change. If the project's own tests fail on `main`, Balto says so and waits for you to mend it.
+
+While a feature is built, only its own tests and the quick check run. Every test of the project runs once more before it lands, and landings happen one at a time, in the order they were ready.
 
 `./balto project budget NAME 30` stops a project before it has spent $30 at API prices. `./balto usage` shows what it used, and how much of your plan. Balto stops taking work at 70%; `keep_for_me_percent` in the worker's file changes that.
 
@@ -70,7 +74,8 @@ Then sign it off, and watch. Plan something for the same project again to add to
 ## Tests
 
 ```
-go test -race ./...                                    # needs Docker
+go test -race -p 4 ./...                               # needs Docker; about 40 seconds of it without
+BALTO_THOROUGH=1 go test ./...                         # the slow sweeps too
 BALTO_RANDOM_RUNS=10000 go test -parallel 24 -timeout 90m -run TestRandomRuns ./internal/server
 BALTO_RANDOM_SEED=123 go test -run TestRandomRuns ./internal/server   # repeat one failing run
 ```

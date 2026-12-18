@@ -36,7 +36,7 @@ const usage = `Usage:
   balto worker --config FILE                run a worker
   balto project create NAME                 for toy work
   balto project create NAME --repo PATH [--trunk main] [--budget DOLLARS]
-                                            for a Go repository
+                                            for a repository
   balto project budget NAME DOLLARS         the most it may spend, at API prices; 0 for no limit
   balto plan PROJECT                        talk to the planner; leave and come back any time
   balto plan PROJECT --say TEXT             say one thing, and wait for the answer

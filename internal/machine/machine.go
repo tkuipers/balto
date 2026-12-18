@@ -26,13 +26,15 @@ const (
 	Auditing    State = "auditing"
 	Describing  State = "describing"
 	Landing     State = "landing"
-	Waiting     State = "waiting" // split: waits for its pieces to be accepted
+	Waiting     State = "waiting"   // split: waits for its pieces to be accepted
+	Preparing   State = "preparing" // setup: an agent works out how the project is built and tested
+	Proving     State = "proving"   // setup: the server tries what it found
 	Accepted    State = "accepted"
 	Stuck       State = "stuck"
 	Withdrawn   State = "withdrawn"
 )
 
-var States = []State{Talking, CheckingSpec, Ready, Analysing, HandedOff, Designing, Building, Testing, Arbitration, Breaking, Auditing, Describing, Landing, Waiting, Accepted, Stuck, Withdrawn}
+var States = []State{Talking, CheckingSpec, Ready, Analysing, HandedOff, Designing, Building, Testing, Arbitration, Breaking, Auditing, Describing, Landing, Waiting, Preparing, Proving, Accepted, Stuck, Withdrawn}
 
 type Role string
 
@@ -45,6 +47,7 @@ const (
 	Impl      Role = "impl"
 	Auditor   Role = "auditor"
 	Writer    Role = "writer"
+	Preparer  Role = "preparer" // works out how a project is built and tested
 )
 
 type Duty string
@@ -65,11 +68,12 @@ const (
 	Judge            Duty = "judge"
 	Describe         Duty = "describe"
 	CheckDescription Duty = "check_description"
+	Setup            Duty = "setup"
 )
 
 // Duties lists the duties of a piece of work, and PlanDuties those of a conversation.
 var (
-	Duties     = []Duty{Design, PlanReview, Tests, CheckTests, WrongAnswers, Build, Ruling, Audit, Judge, Describe, CheckDescription}
+	Duties     = []Duty{Setup, Design, PlanReview, Tests, CheckTests, WrongAnswers, Build, Ruling, Audit, Judge, Describe, CheckDescription}
 	PlanDuties = []Duty{Plan, CheckSpec, Analyse, CheckChanges}
 )
 
@@ -89,6 +93,8 @@ func (d Duty) Role() Role {
 		return Impl
 	case Describe:
 		return Writer
+	case Setup:
+		return Preparer
 	default:
 		return Auditor
 	}
@@ -142,6 +148,7 @@ type Snapshot struct {
 	Late    bool  // the breaker breaks the finished solution, instead of writing wrong answers beforehand
 	Unread  int   // how often an auditor has sent the spec back since the user last did something
 	Blocked bool  // it waits for other pieces to be accepted before it starts
+	Setup   bool  // it works out how the project is built and tested, instead of building something
 	Live    []JobKey
 	Have    Have
 }
@@ -199,6 +206,11 @@ const (
 	RunCancelled     Kind = "run_cancelled"
 	Retried          Kind = "retried"
 
+	RecipeSubmitted Kind = "recipe_submitted"
+	RecipeProved    Kind = "recipe_proved"
+	RecipeRefused   Kind = "recipe_refused"
+	ProjectBroken   Kind = "project_broken" // the project's own tests fail on its newest commit
+
 	PiecesAccepted Kind = "pieces_accepted" // every piece of a split is accepted
 	Unblocked      Kind = "unblocked"       // every piece that it comes after is accepted
 	NotWanted      Kind = "not_wanted"      // its parent is planned again, and no longer needs it
@@ -210,7 +222,8 @@ var Kinds = []Kind{Opened, Spoke, Answered, SaidReady, SpecEdited, SpecSent, Sig
 	ResultSubmitted, TestsBad, SolutionFailed, TestQuestioned, RuledImpl, RuledTest, TestingPassed, BreaksCaught, BreaksBad, Conflict,
 	AuditSubmitted, AuditVoid, AuditPassed, AuditFailed, JudgePassed,
 	JudgeFailed, DescSubmitted, DescApproved, DescRejected, MismatchReported, LandingPassed,
-	LandingFailed, LandingRefused, JobFailed, JobLost, RunCancelled, Retried, PiecesAccepted, Unblocked, NotWanted}
+	LandingFailed, LandingRefused, JobFailed, JobLost, RunCancelled, Retried, PiecesAccepted, Unblocked, NotWanted,
+	RecipeSubmitted, RecipeProved, RecipeRefused, ProjectBroken}
 
 // Event is something that happened to a piece. Job is needed by JobFailed,
 // JobLost, the judge events and the audit results; other job events imply it.
@@ -245,6 +258,7 @@ var jobOf = map[Kind]Duty{
 	JudgePassed: Judge, JudgeFailed: Judge,
 	DescSubmitted: Describe, MismatchReported: Describe,
 	DescApproved: CheckDescription, DescRejected: CheckDescription,
+	RecipeSubmitted: Setup,
 }
 
 // auditEnds are the ways an audit ends. They come from the check of its tests, or
@@ -259,6 +273,7 @@ var serverIn = map[Kind]State{
 	TestsBad: Testing, SolutionFailed: Testing, TestQuestioned: Testing, TestingPassed: Testing,
 	BreaksCaught: Breaking, BreaksBad: Breaking,
 	LandingPassed: Landing, LandingFailed: Landing, LandingRefused: Landing, Conflict: Landing,
+	RecipeProved: Proving, RecipeRefused: Proving, ProjectBroken: Proving,
 }
 
 func (s State) Final() bool { return s == Accepted || s == Withdrawn || s == HandedOff }
@@ -312,6 +327,8 @@ func Want(s Snapshot) []JobKey {
 	case Describing:
 		need(!h.Desc, Describe)
 		need(h.Desc, CheckDescription)
+	case Preparing:
+		need(!h.Result, Setup)
 	}
 	return w
 }
@@ -331,6 +348,8 @@ func WantRun(s Snapshot) string {
 		}
 	case Landing:
 		return "landing"
+	case Proving:
+		return "proving"
 	}
 	return ""
 }
@@ -384,7 +403,7 @@ func Next(s Snapshot, e Event) (Decision, error) {
 		a.Live = slices.Delete(a.Live, i, i+1)
 		d.Ended = &e.Job
 	}
-	if st, ok := serverIn[e.Kind]; ok && s.State != st && !(e.Kind == TestsBad && s.State == Breaking) {
+	if st, ok := serverIn[e.Kind]; ok && s.State != st && !(e.Kind == TestsBad && s.State == Breaking) && !(e.Kind == LandingRefused && s.State == Proving) {
 		return refuse()
 	}
 
@@ -461,7 +480,9 @@ func Next(s Snapshot, e Event) (Decision, error) {
 		if s.State != "" {
 			return refuse()
 		}
-		a.State = Designing
+		if a.State = Designing; s.Setup {
+			a.State = Preparing
+		}
 	case PlanSubmitted:
 		h.Plan = true
 	case PlanApproved:
@@ -547,7 +568,17 @@ func Next(s Snapshot, e Event) (Decision, error) {
 	case LandingPassed:
 		a.State = Accepted
 	case LandingRefused:
-		a.Left, a.State = Landing, Stuck
+		a.Left, a.State = s.State, Stuck
+	case RecipeSubmitted:
+		h.Result, a.State = true, Proving
+	case RecipeProved:
+		a.State = Accepted
+	case RecipeRefused:
+		h.Result, a.State = false, Preparing
+		d.Charge = Preparer
+	case ProjectBroken:
+		h.Result = false
+		a.Left, a.State = Preparing, Stuck
 	case JobFailed, JobLost:
 		d.Charge = e.Job.Duty.Role()
 	case RunCancelled, NotWanted:

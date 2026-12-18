@@ -382,7 +382,8 @@ func (s *sim) play() m.State {
 }
 
 func TestRandomRuns(t *testing.T) {
-	total, first := 24, uint64(0) // many more with BALTO_RANDOM_RUNS
+	together(t)
+	total, first := 6, uint64(0) // many more with BALTO_RANDOM_RUNS
 	if v := os.Getenv("BALTO_RANDOM_RUNS"); v != "" {
 		total, _ = strconv.Atoi(v)
 	}

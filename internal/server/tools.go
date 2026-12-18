@@ -40,6 +40,7 @@ var toolsFor = map[m.Duty][]string{
 	m.Judge:            {"get_piece", "get_solution", "submit_verdict"},
 	m.Describe:         {"get_piece", "submit_description", "report_mismatch"},
 	m.CheckDescription: {"get_piece", "get_solution", "submit_verdict"},
+	m.Setup:            {"get_piece", "submit_recipe"},
 }
 
 // later lists the tools of the design that do not exist yet.
@@ -74,10 +75,11 @@ func decode(args json.RawMessage, v any) *Error {
 
 // call is one tool call, made while the piece is locked.
 type call struct {
-	s  *Server
-	tx pgx.Tx
-	p  *engine.Piece
-	a  *attempt
+	s      *Server
+	tx     pgx.Tx
+	p      *engine.Piece
+	a      *attempt
+	recipe json.RawMessage // how the project is built and tested, as last proved
 }
 
 // Tool answers one tool call. The answer is stored in the transaction that makes
@@ -117,7 +119,7 @@ func (s *Server) Tool(ctx context.Context, session, token, callID, tool string, 
 
 		var result any
 		err = pgx.BeginFunc(ctx, tx, func(sub pgx.Tx) (err error) {
-			result, err = (&call{s, sub, p, a}).run(ctx, tool, args)
+			result, err = (&call{s: s, tx: sub, p: p, a: a}).run(ctx, tool, args)
 			return err
 		})
 		var refused *Error
@@ -151,7 +153,13 @@ func (c *call) run(ctx context.Context, tool string, args json.RawMessage) (any,
 	if len(args) == 0 {
 		args = json.RawMessage("{}")
 	}
+	var err error
+	if c.recipe, err = recipeOf(ctx, c.tx, c.p.ProjectID); err != nil {
+		return nil, err
+	}
 	switch tool {
+	case "submit_recipe":
+		return c.submitRecipe(ctx, args)
 	case "get_project":
 		return c.s.features(ctx, c.tx, c.p.ProjectID)
 	case "update_spec":
@@ -270,6 +278,7 @@ type PieceView struct {
 	Description *Description    `json:"description,omitempty"`
 	Failures    []string        `json:"earlier_failures,omitempty"`
 	Stub        string          `json:"empty_functions,omitempty"` // for code: the plan's patch
+	Recipe      json.RawMessage `json:"recipe,omitempty"`          // for code: how the project is built and tested
 
 	// For a piece that is split, or part of a split.
 	Finishing bool        `json:"finishing,omitempty"` // it is being finished on top of its pieces, which have landed
@@ -303,6 +312,10 @@ func (c *call) getPiece(ctx context.Context) (v PieceView, err error) {
 	}
 	if v.Spec, err = c.s.spec(ctx, c.tx, c.p.SpecID); err != nil {
 		return
+	}
+	v.Recipe = c.recipe
+	if c.a.Key.Duty == m.Setup {
+		return c.getSetup(ctx, v)
 	}
 	var plan Plan
 	if c.p.PlanID != nil {
@@ -532,7 +545,16 @@ func (c *call) runExamples(ctx context.Context, args json.RawMessage) (any, erro
 
 // ground is what this job's piece stands on.
 func (c *call) ground() kind.Ground {
-	return kind.Ground{Project: c.p.ProjectID, Base: c.p.Base, Empty: c.p.Stub}
+	return kind.Ground{Project: c.p.ProjectID, Base: c.p.Base, Empty: c.p.Stub, Recipe: c.recipe}
+}
+
+// recipeOf returns the recipe that a project was last proved to work with, if any.
+func recipeOf(ctx context.Context, tx pgx.Tx, project int64) (recipe json.RawMessage, err error) {
+	err = tx.QueryRow(ctx, "select r.solution from projects j join results r on r.id = j.recipe_id where j.id = $1", project).Scan(&recipe)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return
 }
 
 func (c *call) submitPlan(ctx context.Context, args json.RawMessage) (any, error) {
@@ -616,7 +638,7 @@ func (c *call) submitTests(ctx context.Context, args json.RawMessage) (any, erro
 		if !slices.Contains(tested, t.Requirement) {
 			return nil, refuse("bad_arguments", "test %d: there is no tested requirement %d", i+1, t.Requirement)
 		}
-		if err := k.CheckTest(t.Body); err != nil {
+		if err := k.CheckTest(c.ground(), t.Body); err != nil {
 			return nil, refuse("bad_arguments", "test %d: %v", i+1, err)
 		}
 		covered[t.Requirement] = true

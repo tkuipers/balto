@@ -100,7 +100,7 @@ func (Kind) CheckSolution(_ context.Context, _ kind.Ground, raw json.RawMessage)
 	return err
 }
 
-func (Kind) CheckTest(raw json.RawMessage) error { _, err := ParseTest(raw); return err }
+func (Kind) CheckTest(_ kind.Ground, raw json.RawMessage) error { _, err := ParseTest(raw); return err }
 
 func (Kind) CheckWrong(_ context.Context, _ kind.Ground, raw json.RawMessage) error {
 	s, err := ParseSolution(raw)
@@ -113,6 +113,8 @@ func (Kind) CheckWrong(_ context.Context, _ kind.Ground, raw json.RawMessage) er
 func (Kind) Empty(kind.Ground) json.RawMessage { return json.RawMessage(`{"table":{}}`) }
 
 func (Kind) Inspect(context.Context, kind.Ground, json.RawMessage) (string, error) { return "", nil }
+
+func (Kind) Check(context.Context, kind.Ground, json.RawMessage) (string, error) { return "", nil }
 
 func (Kind) Proves(context.Context, kind.Ground, json.RawMessage, json.RawMessage) (string, error) {
 	return "", nil

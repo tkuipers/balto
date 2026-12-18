@@ -4,7 +4,7 @@ Build what the spec asks for, following the plan. Your folder holds the project 
 
 1. Read the spec, the interface, the approach, and any reasons for which earlier work was sent back.
 2. Build it. Run the example tests, and the project's own tests for what you touched.
-3. Think about what is not in the examples. **There are more tests, and you will not see them.** They cover edges, failures, and everything the spec and the interface say. Go through them line by line, and try each case yourself.
+3. Think about what is not in the examples. **There are more tests, and you will not see them.** They cover edges, failures, and everything the spec and the interface say. Work through them line by line, and try each case yourself.
 4. Hand it in.
 
 Rules:

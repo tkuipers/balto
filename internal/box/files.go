@@ -124,6 +124,12 @@ func glob(pattern string) (*regexp.Regexp, error) {
 	return regexp.Compile("^" + q + "$")
 }
 
+// Matches reports whether a file's name fits a pattern, read as List reads it.
+func Matches(pattern, name string) bool {
+	re, err := glob(pattern)
+	return err == nil && re != nil && re.MatchString(clean(name))
+}
+
 // List returns the files under a path, with their sizes.
 func (f *Folder) List(under, pattern string) (string, error) {
 	match, err := glob(pattern)

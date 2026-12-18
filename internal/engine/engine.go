@@ -81,7 +81,7 @@ func Lock(ctx context.Context, tx pgx.Tx, id int64, whole bool) (*Piece, error) 
 	s.Have.Plan, s.Have.Tests, s.Have.Wrong = p.PlanID != nil, p.TestsAttempt != nil, p.WrongAttempt != nil
 	s.Have.Result, s.Have.Desc = p.ResultID != nil, p.DescID != nil
 	s.Have.Audit, s.Have.Changes = p.AuditAttempt != nil, p.ChangesID != nil
-	s.Late = p.Work != "toy"
+	s.Late, s.Setup = p.Work != "toy", p.Kind == "setup"
 	if err := tx.QueryRow(ctx, `select s.id, coalesce((select array_agg(number order by number) from requirements
 			where spec_id = s.id and judged), '{}')
 		from specs s where piece_id = $1 order by version desc limit 1`, id).Scan(&p.SpecID, &s.Judged); err != nil && !(p.Kind == "plan" && errors.Is(err, pgx.ErrNoRows)) {
@@ -116,7 +116,7 @@ type Change struct {
 
 // Apply is the only place where a piece's state changes. The caller holds the locks from Lock.
 func Apply(ctx context.Context, tx pgx.Tx, p *Piece, c Change, now time.Time) error {
-	if c.Event.Kind == m.LandingPassed {
+	if c.Event.Kind == m.LandingPassed || c.Event.Kind == m.RecipeProved {
 		problems, err := AcceptProblems(ctx, tx, p.ID)
 		if err != nil {
 			return err
@@ -178,6 +178,7 @@ func Apply(ctx context.Context, tx pgx.Tx, p *Piece, c Change, now time.Time) er
 	set(&p.TestsAttempt, h.Tests, m.TestsSubmitted, c.Attempt)
 	set(&p.WrongAttempt, h.Wrong, m.WrongSubmitted, c.Attempt)
 	set(&p.ResultID, h.Result, m.ResultSubmitted, c.Artifact)
+	set(&p.ResultID, h.Result, m.RecipeSubmitted, c.Artifact)
 	set(&p.DescID, h.Desc, m.DescSubmitted, c.Artifact)
 	set(&p.AuditAttempt, h.Audit, m.AuditSubmitted, c.Attempt)
 	set(&p.ChangesID, h.Changes, m.ChangesSubmitted, c.Artifact)
@@ -219,10 +220,16 @@ func Apply(ctx context.Context, tx pgx.Tx, p *Piece, c Change, now time.Time) er
 	}
 	p.Snap = a
 	if a.State == m.Accepted && err == nil {
-		if err = writeFacts(ctx, tx, p); err == nil && p.Parent != nil {
+		if p.Kind == "setup" {
+			// From now on, everything in the project is built and tested this way.
+			exec("update projects set recipe_id = $2, recipe_base = $3, recipe_version = recipe_version + 1 where id = $1", p.ProjectID, p.ResultID, p.Base)
+		} else {
+			err = writeFacts(ctx, tx, p)
+		}
+		if err == nil {
 			err = wake(ctx, tx, p, now)
 		}
-		if p.Parent == nil {
+		if p.Kind == "goal" {
 			exec("update runs set status = 'finished', finished_at = $2 where id = $1", p.RunID, now)
 		}
 	}
@@ -252,6 +259,9 @@ func wake(ctx context.Context, tx pgx.Tx, p *Piece, now time.Time) error {
 		if err := Apply(ctx, tx, q, Change{Event: m.Event{Kind: m.Unblocked}, Reason: fmt.Sprintf("piece %d is accepted", p.ID)}, now); err != nil {
 			return err
 		}
+	}
+	if p.Parent == nil {
+		return nil
 	}
 	var all bool
 	if err := tx.QueryRow(ctx, "select not exists (select from pieces where parent_id = $1 and state not in ('accepted', 'withdrawn'))", *p.Parent).Scan(&all); err != nil || !all {
@@ -302,6 +312,10 @@ const ActiveTests = `select t.* from tests t join pieces p on p.id = t.piece_id
 // missing. It ignores the piece's state and flags, so that a mistake in the
 // state machine cannot get anything accepted.
 func AcceptProblems(ctx context.Context, tx pgx.Tx, piece int64) ([]string, error) {
+	var setup bool
+	if err := tx.QueryRow(ctx, "select kind = 'setup' from pieces where id = $1", piece).Scan(&setup); err != nil {
+		return nil, err
+	}
 	checks := []struct{ problem, sql string }{
 		{"there is no current result", `select not exists (select from pieces p join results r on r.id = p.result_id and r.piece_id = p.id where p.id = $1)`},
 		{"the plan was not approved", `select not exists (select from pieces p join verdicts v on v.plan_id = p.plan_id and v.duty = 'plan_review' and v.passed where p.id = $1)`},
@@ -328,6 +342,15 @@ func AcceptProblems(ctx context.Context, tx pgx.Tx, piece int64) ([]string, erro
 		{"the run was cancelled", `select r.status = 'cancelled' from runs r join pieces p on p.run_id = r.id where p.id = $1`},
 		{"a piece of it is not accepted", `select exists (select from pieces where parent_id = $1 and state not in ('accepted', 'withdrawn'))`},
 		{"a piece that it comes after is not accepted", `select exists (select from piece_after a join pieces b on b.id = a.after_id where a.piece_id = $1 and b.state <> 'accepted')`},
+		{"the project has no proved recipe", `select j.kind <> 'toy' and j.recipe_id is null from pieces p join runs r on r.id = p.run_id join projects j on j.id = r.project_id where p.id = $1`},
+	}
+	if setup {
+		checks = []struct{ problem, sql string }{
+			{"there is no current recipe", `select not exists (select from pieces p join results r on r.id = p.result_id and r.piece_id = p.id where p.id = $1)`},
+			{"the server has not proved the recipe", `select not exists (select from pieces p join test_runs r on r.piece_id = p.id and r.purpose = 'proving'
+				and r.status = 'passed' and r.result_id = p.result_id where p.id = $1)`},
+			{"the run was cancelled", `select r.status = 'cancelled' from runs r join pieces p on p.run_id = r.id where p.id = $1`},
+		}
 	}
 	var found []string
 	for _, c := range checks {

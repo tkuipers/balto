@@ -56,6 +56,7 @@ func sh(t *testing.T, c *Container, script string) Result {
 
 func TestSealed(t *testing.T) {
 	pgtest.NeedsDocker(t)
+	t.Parallel()
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "mine"), []byte("hello"), 0o644)
 	c := start(t, Spec{Dir: dir, Writable: true})
@@ -88,6 +89,7 @@ func TestSealed(t *testing.T) {
 
 func TestStopsWhatNeverEnds(t *testing.T) {
 	pgtest.NeedsDocker(t)
+	t.Parallel()
 	c := start(t, Spec{})
 	id := c.id
 	began := time.Now()
@@ -102,6 +104,7 @@ func TestStopsWhatNeverEnds(t *testing.T) {
 
 func TestLongOutput(t *testing.T) {
 	pgtest.NeedsDocker(t)
+	t.Parallel()
 	c := start(t, Spec{})
 	r, err := c.Exec(ctx, time.Minute, 1000, "sh", "-c", "echo first; seq 100000; echo last")
 	if err != nil || len(r.Output) > 1100 || !strings.HasPrefix(r.Output, "first") || !strings.HasSuffix(r.Output, "last\n") || !strings.Contains(r.Output, "left out") {
@@ -115,6 +118,7 @@ func TestLongOutput(t *testing.T) {
 // A service can be reached by name, and still nothing beyond it. One job cannot reach another's.
 func TestServices(t *testing.T) {
 	pgtest.NeedsDocker(t)
+	t.Parallel()
 	db := Service{Name: "db", Image: image, Env: map[string]string{"POSTGRES_HOST_AUTH_METHOD": "trust"}, Ready: []string{"pg_isready", "-h", "127.0.0.1"}}
 	c := start(t, Spec{Services: []Service{db}})
 	if r := sh(t, c, "psql -h db -U postgres -Atc 'select 41+1'"); !strings.Contains(r.Output, "42") {
@@ -135,6 +139,7 @@ func TestServices(t *testing.T) {
 
 func TestClean(t *testing.T) {
 	pgtest.NeedsDocker(t)
+	t.Parallel()
 	owner := "box-test-clean-" + filepath.Base(t.TempDir())
 	mine := start(t, Spec{Owner: owner, Services: []Service{{Name: "db", Image: image, Env: map[string]string{"POSTGRES_HOST_AUTH_METHOD": "trust"}}}})
 	other := start(t, Spec{Owner: owner + "x"})

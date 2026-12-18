@@ -264,6 +264,7 @@ func TestFinalCheckStopsLanding(t *testing.T) {
 }
 
 func TestGoingWrong(t *testing.T) {
+	together(t)
 	for _, c := range []struct {
 		duty    m.Duty
 		do      string
@@ -586,6 +587,9 @@ func TestToolsPerDuty(t *testing.T) {
 		m.Describe: "get_piece submit_description report_mismatch", m.CheckDescription: "get_piece get_solution submit_verdict",
 	}
 	for _, d := range m.Duties {
+		if d == m.Setup {
+			continue // only code is set up; see setup_test.go
+		}
 		r := newRig(t)
 		w := r.connect("w", cheapA, strongB)
 		_, piece := r.start(spec)

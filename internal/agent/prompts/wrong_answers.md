@@ -7,7 +7,7 @@ For each requirement that is not marked as judged, make one small change to the 
 For each change:
 
 1. Write a short test in a new file that passes on the work as it is.
-2. Change the code. It must still compile, and your test must now fail.
+2. Change the code. The project must still pass its check, and your test must now fail.
 3. Call submit_break. It checks both, keeps the change, and puts your folder back as it was.
 
 Your test must fail because the spec is no longer met, in a way that the spec's own words show. A change that nobody could object to is not a break. When every requirement has one, hand them all in.

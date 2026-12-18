@@ -37,14 +37,17 @@ type Config struct {
 	RunLease       time.Duration // how long one test run may take before another try
 	Retry          time.Duration // how long to wait when tests cannot be run, or work cannot land
 	LandingRepeats int
+	TestRuns       int                  // how many test runs may go on at once
+	Breaks         int                  // how many of a breaker's changes are tried at once
 	Repos          *repo.Store          // for projects about code; without it there can be none
 	Kinds          map[string]kind.Kind // the kinds of work it can test, besides toys
 }
 
 type Server struct {
-	db      *store.DB
-	cfg     Config
-	started time.Time
+	db       *store.DB
+	cfg      Config
+	started  time.Time
+	claiming sync.Mutex // test runs are claimed one at a time
 }
 
 func New(db *store.DB, cfg Config) *Server {
@@ -64,6 +67,12 @@ func New(db *store.DB, cfg Config) *Server {
 	def(&cfg.Retry, 30*time.Second)
 	if cfg.LandingRepeats == 0 {
 		cfg.LandingRepeats = 5
+	}
+	if cfg.TestRuns == 0 {
+		cfg.TestRuns = 3
+	}
+	if cfg.Breaks == 0 {
+		cfg.Breaks = 4
 	}
 	s := &Server{db: db, cfg: cfg}
 	s.started = s.now()
@@ -255,7 +264,7 @@ func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, er
 			join pieces p on p.id = j.piece_id
 			join runs r on r.id = p.run_id
 				and (r.max_attempts is null or p.kind = 'plan' or r.max_attempts > (select count(*) from attempts a join pieces g on g.id = a.piece_id where g.run_id = r.id and g.kind <> 'plan'))
-				and (r.status = 'active' or (p.kind = 'plan' and r.status <> 'cancelled'))
+				and (r.status = 'active' or (p.kind = 'plan' and r.status <> 'cancelled') or (p.kind = 'setup' and r.status = 'planning'))
 			join projects w on w.id = r.project_id
 			left join attempts maker on maker.id = case j.duty
 				when 'check_spec' then (select max(id) from attempts where piece_id = p.id and duty = 'plan' and outcome = 'done')
@@ -351,6 +360,7 @@ func (s *Server) assign(ctx context.Context, tx pgx.Tx, c candidate, worker int6
 	// Both rows are read again under a lock, since the list was read without one.
 	var ok bool
 	err := tx.QueryRow(ctx, `select status = 'active' or (status <> 'cancelled' and (select kind = 'plan' from pieces where id = $2))
+			or (status = 'planning' and (select kind = 'setup' from pieces where id = $2))
 		from runs where id = $1 for share skip locked`, c.Run, c.Piece).Scan(&ok)
 	if err == nil && ok {
 		err = tx.QueryRow(ctx, "select status = 'ready' from jobs where id = $1 for no key update skip locked", c.Job).Scan(&ok)
@@ -364,7 +374,7 @@ func (s *Server) assign(ctx context.Context, tx pgx.Tx, c candidate, worker int6
 	job := &Job{Token: token, Piece: c.Piece, Duty: c.Duty, Model: model.Name, LimitSeconds: int(s.cfg.JobLimit.Seconds()), Kind: c.Kind}
 	if s.cfg.Repos != nil && c.Kind != "toy" {
 		// A plan starts from the newest commit, and the rest of the work from the plan's.
-		if job.Base = c.Base; job.Base == "" || c.Duty == m.Design || slices.Contains(m.PlanDuties, c.Duty) {
+		if job.Base = c.Base; job.Base == "" || c.Duty == m.Design || c.Duty == m.Setup || slices.Contains(m.PlanDuties, c.Duty) {
 			job.Base = s.cfg.Repos.Head(c.Project)
 		}
 		if job.Base == "" {
@@ -714,27 +724,30 @@ func (s *Server) Loop(ctx context.Context, sweepEvery, testEvery time.Duration) 
 			slog.Error(what, "error", err)
 		}
 	}
-	// Testing real code takes minutes, and nothing else may wait for it.
+	// Testing real code takes minutes, and nothing else may wait for it. Several
+	// test runs go on side by side.
 	var testing sync.WaitGroup
 	defer testing.Wait()
-	testing.Go(func() {
-		test := time.NewTicker(testEvery)
-		defer test.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-test.C:
-			}
-			for ctx.Err() == nil {
-				did, err := s.TestStep(ctx)
-				report("test run", err)
-				if !did || err != nil {
-					break
+	for range s.cfg.TestRuns {
+		testing.Go(func() {
+			test := time.NewTicker(testEvery)
+			defer test.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-test.C:
+				}
+				for ctx.Err() == nil {
+					did, err := s.TestStep(ctx)
+					report("test run", err)
+					if !did || err != nil {
+						break
+					}
 				}
 			}
-		}
-	})
+		})
+	}
 	for {
 		select {
 		case <-ctx.Done():

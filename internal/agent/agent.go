@@ -35,6 +35,7 @@ var finishing = map[m.Duty][]string{
 	m.Judge:            {"submit_verdict"},
 	m.Describe:         {"submit_description", "report_mismatch"},
 	m.CheckDescription: {"submit_verdict"},
+	m.Setup:            {"submit_recipe"},
 }
 
 // Finishes reports whether a successful call of this tool ends the job.
@@ -81,17 +82,17 @@ func shape(fields object) object {
 var fileTools = []mcp.Tool{
 	{Name: "list_files", Description: "List the project's files, with their sizes.", Schema: shape(object{
 		"path?":    text("only under this folder"),
-		"pattern?": text("only names like this, for example *.go or internal/**/*_test.go"),
+		"pattern?": text("only names like this, for example *.md or docs/**/*.txt"),
 	})},
 	{Name: "read_file", Description: "Read a file of the project. Lines are numbered.", Schema: shape(object{
 		"path":   text("the file"),
 		"from?":  number("the first line to read; 1 if left out"),
 		"lines?": number("how many lines; 2000 if left out"),
 	})},
-	{Name: "search", Description: "Find the lines in the project's files that match a regular expression (Go syntax).", Schema: shape(object{
+	{Name: "search", Description: "Find the lines in the project's files that match a regular expression (RE2 syntax).", Schema: shape(object{
 		"regex":    text("what to look for"),
 		"path?":    text("only under this folder"),
-		"pattern?": text("only in files with names like this, for example *.go"),
+		"pattern?": text("only in files with names like this, for example *.md"),
 	})},
 }
 
@@ -108,8 +109,8 @@ var changeTools = []mcp.Tool{
 	{Name: "remove_file", Description: "Delete a file.", Schema: shape(object{"path": text("the file")})},
 }
 
-var runTool = mcp.Tool{Name: "run", Description: "Run a shell command in your folder, in a container without internet. Go and the project's modules are there, and so are the services that its tests need. It is stopped after 10 minutes.",
-	Schema: shape(object{"command": text("for bash")})}
+var runTool = mcp.Tool{Name: "run", Description: "Run a shell command in your folder, in a container without internet, built from the project's recipe. Its tools and dependencies are there, and so are the services that its tests need. It is stopped after 10 minutes.",
+	Schema: shape(object{"command": text("for sh")})}
 
 var requirement = shape(object{
 	"text":    text("one thing that must be true, in words that somebody who was not there can test"),
@@ -158,6 +159,22 @@ var balto = map[string]mcp.Tool{
 	})},
 }
 
+// environment adds what an image and its containers are made of to fields.
+func environment(fields object) object {
+	fields["dockerfile"] = text("builds the environment: the tools, and the dependencies from the inputs")
+	fields["inputs"] = list(text("a file of the project"), "the files that the Dockerfile copies in, such as the files that pin dependencies; nothing else of the project is there while it is built")
+	fields["env?"] = object{"type": "object", "additionalProperties": object{"type": "string"}, "description": "variables for every command"}
+	fields["caches?"] = list(text("an absolute folder of the image"), "folders that commands may write to, such as a build cache; each container gets its own copy of what the image holds there")
+	fields["services?"] = list(shape(object{
+		"name":   text("the host name that the project reaches it by"),
+		"image":  text("the image it runs"),
+		"env?":   object{"type": "object", "additionalProperties": object{"type": "string"}},
+		"args?":  list(text("an argument"), "arguments for the image"),
+		"ready?": list(text("an argument"), "a command in it that succeeds once it is ready"),
+	}), "containers that the tests need beside them, such as a database")
+	return fields
+}
+
 // verdict is what every checker but the auditor hands in.
 func verdict(about string) mcp.Tool {
 	return mcp.Tool{Description: about, Schema: shape(object{"pass": object{"type": "boolean"}, "reason?": text("needed if it does not pass; at most 150 words. Say what is wrong and where, so that it can be put right")})}
@@ -168,9 +185,9 @@ var special = map[m.Duty]map[string]mcp.Tool{
 	m.Judge: {"submit_verdict": {Description: "Say whether the solution meets the requirement you were given.",
 		Schema: shape(object{"pass": object{"type": "boolean"}, "reason": text("what decides it, with the place in the code or the passage; at most 150 words")})}},
 	m.CheckDescription: {"submit_verdict": verdict("Say whether every claim in the description is true.")},
-	m.Audit: {"submit_tests": {Description: "Hand in your own tests. The first time, hand in your blind tests, at least one for each requirement that can be tested. They are then locked, and you may ask for the solution. After that you may hand in more, aimed at whatever looks weak. Each must be a function in a _test.go file that you wrote. The server runs them.",
+	m.Audit: {"submit_tests": {Description: "Hand in your own tests. The first time, hand in your blind tests, at least one for each requirement that can be tested. They are then locked, and you may ask for the solution. After that you may hand in more, aimed at whatever looks weak. Each is one test in a new test file that you wrote. The server runs them.",
 		Schema: shape(object{"tests": list(shape(object{
-			"requirement": number("the requirement it tests"), "file": text("the _test.go file"), "test": text("the name of the function"),
+			"requirement": number("the requirement it tests"), "file": text("the test file"), "test": text("the name of the test, as test_one takes it"),
 			"stays_true?": object{"type": "boolean", "description": "true if it guards something that already works, and so passes before the feature exists"},
 		}), "")})}},
 }
@@ -178,7 +195,7 @@ var special = map[m.Duty]map[string]mcp.Tool{
 func init() {
 	add := func(name string, t mcp.Tool) { balto[name] = t }
 	add("submit_plan", mcp.Tool{Description: "Hand in the plan. The empty functions are taken from your folder. The code must compile.", Schema: shape(object{
-		"interface":    text("the Go declarations that others will build and test against, with a comment on each that says exactly what it does, and any behaviour that can be seen from outside, such as commands and messages"),
+		"interface":    text("the declarations that others will build and test against, with a comment on each that says exactly what it does, and any behaviour that can be seen from outside, such as commands and messages"),
 		"approach":     text("how to build it: the files and functions to change, and in which order. Only the builder sees this"),
 		"constraints?": text("what the builder must not do, or must keep in mind"),
 	})})
@@ -198,12 +215,31 @@ func init() {
 		"finish": text("what is left to do once the pieces have landed"),
 	})})
 	add("submit_plan_review", verdict("Accept the plan or the split, or send it back."))
-	add("submit_tests", mcp.Tool{Description: "Hand in tests from your folder. Hand in the examples first, then the hidden tests. Set done with the last ones. Each must compile against the empty functions, and fail there.", Schema: shape(object{
+	add("try_environment", mcp.Tool{Description: "Build an image from a Dockerfile, as a recipe would, and run one command in it. The project's files are at /work, read-only, as they are when tests run. Building may use the internet; the command may not.", Schema: shape(environment(object{
+		"command": text("for sh, run in /work"),
+	}))})
+	add("submit_recipe", mcp.Tool{Description: "Hand in how the project is built and tested. It is tried first as the server will try it, and refused with the reason if it does not work.", Schema: shape(object{
+		"recipe": shape(environment(object{
+			"check?":   text("a quick command, such as formatting, compiling and linting; leave it out if there is none"),
+			"test_one": text("runs one test; {file}, {dir} and {name} are filled in, each quoted for the shell"),
+			"test_all": text("runs every test of the project"),
+			"tests":    list(text("a pattern, such as tests/**/test_*.ext; ** crosses folders, * does not"), "the files that are tests; testers may write only these"),
+			"minutes":  number("how long test_all may take, from 1 to 120"),
+			"canary": shape(object{
+				"file":   text("a new test file that fits the patterns"),
+				"source": text("everything in it"),
+				"pass":   text("the name of a test in it that passes"),
+				"fail":   text("the name of a test in it that fails"),
+			}),
+		})),
+		"failing?": text("only if the project's own check or tests fail on its newest commit, whatever the recipe: what is wrong; at most 150 words"),
+	})})
+	add("submit_tests", mcp.Tool{Description: "Hand in tests from your folder. Hand in the examples first, then the hidden tests. Set done with the last ones. With them in place the project must pass its check, and each must fail on the empty functions.", Schema: shape(object{
 		"tests": list(shape(object{
 			"requirement": number("the requirement it tests"),
 			"kind":        object{"type": "string", "enum": []string{"example", "hidden"}, "description": "the builder sees examples, and they become part of the project. It never sees hidden tests"},
-			"file":        text("the _test.go file. Keep examples and hidden tests in different files"),
-			"test":        text("the name of the function"),
+			"file":        text("the test file. Keep examples and hidden tests in different files"),
+			"test":        text("the name of the test, as test_one takes it"),
 			"stays_true?": object{"type": "boolean", "description": "true if it guards something that already works, and so passes before the feature exists"},
 		}), ""),
 		"done?": object{"type": "boolean", "description": "true if no more tests will follow"},
@@ -211,11 +247,11 @@ func init() {
 	add("submit_test_check", mcp.Tool{Description: "Finish the check. Name every test that must be set aside; an empty list accepts them all.", Schema: shape(object{
 		"set_aside": list(shape(object{"test": number("its id"), "reason": text("what it expects that the spec and the interface do not say; at most 150 words")}), ""),
 	})})
-	add("submit_result", mcp.Tool{Description: "Hand in your work: everything you changed in your folder. It must compile and be formatted with gofmt.", Schema: shape(object{})})
+	add("submit_result", mcp.Tool{Description: "Hand in your work: everything you changed in your folder. It must pass the project's check.", Schema: shape(object{})})
 	add("submit_break", mcp.Tool{Description: "Keep the change that is in your folder now as one way to break a requirement. Your folder is then put back as it was.", Schema: shape(object{
 		"requirement": number("the requirement it breaks"),
 		"why":         text("what goes wrong, in a sentence"),
-		"proof_file":  text("a new _test.go file that you wrote"),
+		"proof_file":  text("a new test file that you wrote"),
 		"proof_test":  text("a test in it that passes on the working solution, and fails with your change"),
 	})})
 	add("submit_wrong_answers", mcp.Tool{Description: "Finish, and hand in all the changes you kept. There must be at least one for each requirement that can be tested.", Schema: shape(object{})})
@@ -259,6 +295,7 @@ var toolsFor = map[m.Duty][]string{
 	m.Judge:            {"get_piece", "submit_verdict", "+run"},
 	m.Describe:         {"get_piece", "submit_description", "report_mismatch"},
 	m.CheckDescription: {"get_piece", "submit_verdict", "+run"},
+	m.Setup:            {"get_piece", "try_environment", "submit_recipe"},
 
 	m.Plan:         {"get_piece", "get_project", "update_spec", "send_message", "say_ready"},
 	m.CheckSpec:    {"get_piece", "submit_spec_check"},

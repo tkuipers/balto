@@ -22,7 +22,7 @@ var Desks = []struct {
 	{"planner", []m.Duty{m.Plan}},
 	{"spec auditor", []m.Duty{m.CheckSpec, m.CheckChanges}},
 	{"analyst", []m.Duty{m.Analyse}},
-	{"architect", []m.Duty{m.Design}},
+	{"architect", []m.Duty{m.Setup, m.Design}}, // setup: how the project is built and tested
 	{"plan reviewer", []m.Duty{m.PlanReview}},
 	{"builder", []m.Duty{m.Build}},
 	{"test writer", []m.Duty{m.Tests}},

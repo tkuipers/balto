@@ -175,7 +175,7 @@ func env(called *[]string) worker.Env {
 	}
 }
 
-var job = server.Job{Attempt: 5, Duty: m.Plan, Model: "some-model", LimitSeconds: 60, Kind: "go"}
+var job = server.Job{Attempt: 5, Duty: m.Plan, Model: "some-model", LimitSeconds: 60, Kind: "code"}
 
 func transcript(t *testing.T, a *Adapter) string {
 	t.Helper()

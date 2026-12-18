@@ -59,7 +59,7 @@ type Worker struct {
 	Adapter   Adapter
 	Slots     int
 	Heartbeat time.Duration // default 15 s
-	Poll      time.Duration // default 1 s
+	Poll      time.Duration // how often it asks for work when it has none; default 1 s
 
 	session string
 	mu      sync.Mutex

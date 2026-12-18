@@ -28,6 +28,11 @@ func at(st State) Snapshot {
 	case Stuck:
 		s.Left = Building
 		s.Have = Have{Plan: true, PlanOK: true}
+	case Preparing:
+		s.Setup, s.Judged = true, nil
+	case Proving:
+		s.Setup, s.Judged = true, nil
+		s.Have.Result = true
 	case Talking, CheckingSpec, Ready:
 		s.Have.Replied = true
 	case Analysing:
@@ -145,6 +150,14 @@ func TestTransitions(t *testing.T) {
 		{"what it comes after is accepted", Snapshot{State: Designing}, Event{Kind: Unblocked}, Designing, []JobKey{key(Design)}, 0, ""},
 		{"no longer wanted", at(Waiting), Event{Kind: NotWanted}, Withdrawn, nil, 0, ""},
 		{"no longer wanted while building", at(Building), Event{Kind: NotWanted}, Withdrawn, nil, 3, ""},
+
+		{"setup created", Snapshot{Setup: true}, Event{Kind: Created}, Preparing, []JobKey{key(Setup)}, 0, ""},
+		{"recipe handed in", at(Preparing), Event{Kind: RecipeSubmitted}, Proving, nil, 0, ""},
+		{"recipe proved", at(Proving), Event{Kind: RecipeProved}, Accepted, nil, 0, ""},
+		{"recipe refused", at(Proving), Event{Kind: RecipeRefused}, Preparing, []JobKey{key(Setup)}, 0, Preparer},
+		{"the project is broken", at(Proving), Event{Kind: ProjectBroken}, Stuck, nil, 0, ""},
+		{"recipe refused by the final check", at(Proving), Event{Kind: LandingRefused}, Stuck, nil, 0, ""},
+		{"setup retried", Snapshot{State: Stuck, Left: Preparing, Setup: true}, Event{Kind: Retried}, Preparing, []JobKey{key(Setup)}, 0, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -221,6 +234,8 @@ func TestEveryPair(t *testing.T) {
 		{"accepted", at(Accepted), key(Build), nil},
 		{"stuck", at(Stuck), key(Build), []Kind{Retried, RunCancelled, SpecChanged}},
 		{"withdrawn", at(Withdrawn), key(Build), nil},
+		{"preparing", at(Preparing), key(Setup), []Kind{RecipeSubmitted, JobFailed, JobLost, RunCancelled, SpecChanged}},
+		{"proving", at(Proving), key(Setup), []Kind{RecipeProved, RecipeRefused, ProjectBroken, LandingRefused, RunCancelled, SpecChanged}},
 	}
 	for _, p := range positions {
 		for _, k := range Kinds {
@@ -295,7 +310,7 @@ func TestAlwaysEnds(t *testing.T) {
 	}
 	for seed := range seeds {
 		r := rand.New(rand.NewPCG(seed, 1))
-		s := Snapshot{Judged: []int{2}, Late: seed%2 == 1}
+		s := Snapshot{Judged: []int{2}, Late: seed%2 == 1, Setup: seed%5 == 0}
 		for step := 0; ; step++ {
 			ev := slices.DeleteFunc(possible(s), func(e Event) bool { return e.Kind == Conflict && r.IntN(4) > 0 }) // the trunk does not move for ever
 			if len(ev) == 0 {

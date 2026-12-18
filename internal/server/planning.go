@@ -76,12 +76,26 @@ func (s *Server) saveSpec(ctx context.Context, tx pgx.Tx, piece int64, spec Spec
 
 // newGoal adds a run's goal and starts work on it.
 func (s *Server) newGoal(ctx context.Context, tx pgx.Tx, run int64, spec Spec, from *int64) (int64, error) {
+	var project int64
+	if err := tx.QueryRow(ctx, "select project_id from runs where id = $1", run).Scan(&project); err != nil {
+		return 0, err
+	}
+	// Nothing is built until the project's recipe is proved.
+	setup, err := s.setupFor(ctx, tx, project, run, false, "the project has no recipe yet")
+	if err != nil {
+		return 0, err
+	}
 	var piece int64
 	if err := tx.QueryRow(ctx, "insert into pieces (run_id, created_at) values ($1, $2) returning id", run, s.now()).Scan(&piece); err != nil {
 		return 0, err
 	}
 	if _, _, err := s.saveSpec(ctx, tx, piece, spec, "server", from); err != nil {
 		return 0, err
+	}
+	if setup != 0 {
+		if _, err := tx.Exec(ctx, "insert into piece_after values ($1, $2)", piece, setup); err != nil {
+			return 0, err
+		}
 	}
 	p, err := engine.Lock(ctx, tx, piece, false)
 	if err != nil {
@@ -535,8 +549,11 @@ func (s *Server) proceed(ctx context.Context, tx pgx.Tx, p *engine.Piece) error 
 		}
 	}
 	if len(adds.Requirements) == 0 {
-		_, err := tx.Exec(ctx, "update runs set status = 'finished', finished_at = $2 where id = $1 and status = 'planning'", p.RunID, s.now())
-		return err
+		tag, err := tx.Exec(ctx, "update runs set status = 'finished', finished_at = $2 where id = $1 and status = 'planning'", p.RunID, s.now())
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		return s.withdrawSetup(ctx, tx, p.RunID, "nothing is to be built in this run")
 	}
 	run := p.RunID
 	if p.RunStatus != "planning" { // the run it was meant to change ended in the meantime
@@ -786,6 +803,10 @@ func (s *Server) startConversation(ctx context.Context, tx pgx.Tx, project int64
 	} else if err := tx.QueryRow(ctx, "insert into runs (project_id, status, created_at) values ($1, 'planning', $2) returning id", project, s.now()).Scan(&run); err != nil {
 		return 0, err
 	}
+	// The project's recipe is worked out while the user talks, so that it is ready at the sign-off.
+	if _, err := s.setupFor(ctx, tx, project, run, false, "the project has no recipe yet"); err != nil {
+		return 0, err
+	}
 	var piece int64
 	if err := tx.QueryRow(ctx, "insert into pieces (run_id, kind, created_at) values ($1, 'plan', $2) returning id", run, s.now()).Scan(&piece); err != nil {
 		return 0, err
@@ -880,8 +901,11 @@ func (s *Server) Abandon(ctx context.Context, project string) error {
 		if err := engine.Apply(ctx, tx, p, engine.Change{Event: m.Event{Kind: m.RunCancelled}, Reason: "the user abandoned it"}, s.now()); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, "update runs set status = 'cancelled' where id = $1 and status = 'planning'", p.RunID)
-		return err
+		tag, err := tx.Exec(ctx, "update runs set status = 'cancelled' where id = $1 and status = 'planning'", p.RunID)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		return s.withdrawSetup(ctx, tx, p.RunID, "the conversation was abandoned")
 	})
 }
 
@@ -1076,6 +1100,20 @@ func (s *Server) waiting(ctx context.Context, tx pgx.Tx, needs *[]Need) error {
 		return err
 	}
 	*needs = append(*needs, blocked...)
+	rows, err = tx.Query(ctx, `select w.name, t.piece_id, 'it waits to land until piece ' || s.id || ' has found out again how the project is built and tested',
+			'nothing; it goes on by itself', t.created_at, 'wait', r.id
+		from test_runs t join pieces p on p.id = t.piece_id join runs r on r.id = p.run_id join projects w on w.id = r.project_id
+		join lateral (select q.id from pieces q join runs u on u.id = q.run_id where u.project_id = w.id and q.kind = 'setup'
+			and q.state not in ('accepted', 'withdrawn') order by q.id limit 1) s on true
+		where t.purpose = 'landing' and t.status = 'queued' order by t.id`)
+	if err != nil {
+		return err
+	}
+	setup, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Need])
+	if err != nil {
+		return err
+	}
+	*needs = append(*needs, setup...)
 	rows, err = tx.Query(ctx, `select w.name, 0::bigint, 'run ' || r.id || ' has used its ' || r.max_attempts || ' agent runs', 'balto run allow ' || r.id || ' 20', r.created_at, 'limit', r.id
 		from runs r join projects w on w.id = r.project_id where r.status = 'active'
 		and r.max_attempts <= (select count(*) from attempts a join pieces g on g.id = a.piece_id where g.run_id = r.id and g.kind <> 'plan') order by r.id`)

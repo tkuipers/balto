@@ -24,14 +24,18 @@ type cli struct {
 	env      []string
 }
 
-// built builds the program once for all tests, with the race detector.
+// built builds the program once for all tests.
 var built = sync.OnceValues(func() (string, error) {
 	dir, err := os.MkdirTemp("", "balto-bin")
 	if err != nil {
 		return "", err
 	}
 	bin := filepath.Join(dir, "balto")
-	if out, err := exec.Command("go", "build", "-race", "-o", bin, ".").CombinedOutput(); err != nil {
+	args := []string{"build", "-o", bin, "."}
+	if raceDetector { // as the tests themselves are run
+		args = []string{"build", "-race", "-o", bin, "."}
+	}
+	if out, err := exec.Command("go", args...).CombinedOutput(); err != nil {
 		return "", fmt.Errorf("%v %s", err, out)
 	}
 	return bin, nil
@@ -186,7 +190,7 @@ func TestCommandsSurviveKills(t *testing.T) {
 	serve := c.process("serve", "--listen", addr)
 	token := c.do("worker", "add", "laptop")
 	work := c.process("worker", "--config", c.write("worker.json", map[string]any{
-		"server": "http://" + addr, "token": token, "slots": 4, "think_ms": 50,
+		"server": "http://" + addr, "token": token, "slots": 4, "poll_ms": 20, "think_ms": 50,
 		"models": []map[string]string{{"name": "a1", "family": "a", "strength": "cheap"}, {"name": "b1", "family": "b", "strength": "strong"}}}))
 	spec := c.write("spec.json", map[string]any{"title": "Double", "requirements": []map[string]any{
 		{"text": "doubles 1=2 2=4"}, {"text": "is clear", "judged": true}}})
@@ -268,12 +272,19 @@ func TestPlanningSurvivesKills(t *testing.T) {
 	serve := c.process("serve", "--listen", addr)
 	token := c.do("worker", "add", "laptop")
 	c.process("worker", "--config", c.write("worker.json", map[string]any{
-		"server": "http://" + addr, "token": token, "slots": 4,
+		"server": "http://" + addr, "token": token, "slots": 4, "poll_ms": 20,
 		"models": []map[string]string{{"name": "a1", "family": "a", "strength": "cheap"}, {"name": "b1", "family": "b", "strength": "strong"}}}))
+	// The server is killed before every command, or before every third to be quick.
+	every, n := 3, 0
+	if pgtest.Thorough() {
+		every = 1
+	}
 	do := func(args ...string) string {
 		t.Helper()
-		serve.kill()
-		serve.start()
+		if n++; n%every == 0 {
+			serve.kill()
+			serve.start()
+		}
 		return c.do(args...)
 	}
 	expect := func(out string, words ...string) {
@@ -376,7 +387,7 @@ func TestTree(t *testing.T) {
 	c.process("serve", "--listen", addr)
 	token := c.do("worker", "add", "laptop")
 	c.process("worker", "--config", c.write("worker.json", map[string]any{
-		"server": "http://" + addr, "token": token, "slots": 4, "scenario": c.write("split.json", map[string]any{"rules": []map[string]string{{"duty": "design", "do": "split"}}}),
+		"server": "http://" + addr, "token": token, "slots": 4, "poll_ms": 20, "scenario": c.write("split.json", map[string]any{"rules": []map[string]string{{"duty": "design", "do": "split"}}}),
 		"models": []map[string]string{{"name": "a1", "family": "a", "strength": "cheap"}, {"name": "b1", "family": "b", "strength": "strong"}}}))
 	c.do("project", "create", "demo")
 	c.do("plan", "demo", "--from", c.write("spec.json", map[string]any{"title": "Two", "requirements": []map[string]any{

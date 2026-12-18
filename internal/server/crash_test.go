@@ -124,7 +124,7 @@ func (h *host) retry(fn func(*server.Server) error) {
 
 func (h *host) work(c context.Context, token string, fake *worker.Fake) error {
 	w := &worker.Worker{Client: &client.Client{Base: h.ts.URL, Token: token, HTTP: h.ts.Client()}, Adapter: fake, Slots: 4,
-		Models: []m.Model{cheapA, strongB}, Heartbeat: 20 * time.Millisecond, Poll: 8 * time.Millisecond}
+		Models: []m.Model{cheapA, strongB}, Heartbeat: 50 * time.Millisecond, Poll: 8 * time.Millisecond} // a busy machine must not look like a silent worker
 	return w.Run(c)
 }
 
@@ -162,6 +162,7 @@ func (h *host) setup(s0 ...server.Spec) (token string, piece int64) {
 func calm(string, string) error { return nil }
 
 func TestOverHTTP(t *testing.T) {
+	together(t)
 	for _, c := range []struct {
 		name    string
 		rules   []worker.Rule
@@ -199,6 +200,7 @@ func TestOverHTTP(t *testing.T) {
 }
 
 func TestHangingAgent(t *testing.T) {
+	together(t)
 	h := newHost(t, calm)
 	token, piece := h.setup()
 	run, cancel := context.WithCancel(ctx)
@@ -227,6 +229,7 @@ func TestHangingAgent(t *testing.T) {
 
 // The server crashes just before, then just after, the first commit, the second, and so on.
 func TestCrashAtEveryCommit(t *testing.T) {
+	together(t)
 	if !pgtest.Thorough() {
 		t.Skip("slow; TestCrashAtSomeCommits covers a sample. Set BALTO_THOROUGH for all of them")
 	}
@@ -238,6 +241,7 @@ func TestCrashAtEveryCommit(t *testing.T) {
 
 // A sample of them, for every change: one crash in each part of the loop.
 func TestCrashAtSomeCommits(t *testing.T) {
+	together(t)
 	check := func(h *host, d server.PieceDetail) string {
 		return once(d, "created", "plan_submitted", "plan_approved", "tests_submitted", "result_submitted", "testing_passed", "audit_passed", "description_approved", "landing_passed")
 	}
@@ -261,6 +265,7 @@ func TestCrashAtSomeCommits(t *testing.T) {
 // split, accept the first piece, accept the last piece and wake the goal, and
 // accept the goal. BALTO_RANDOM_RUNS asks for every commit instead.
 func TestCrashAtEveryCommitWhileSplitting(t *testing.T) {
+	together(t)
 	fake := &worker.Fake{Rules: []worker.Rule{{Duty: m.Design, Do: worker.DoSplit}}}
 	check := func(h *host, d server.PieceDetail) string {
 		if len(d.Pieces) != 3 {

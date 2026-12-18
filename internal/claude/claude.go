@@ -50,7 +50,7 @@ type limit struct {
 // transcripts are kept this long (starting value).
 const keepTranscripts = 90 * 24 * time.Hour
 
-func (a *Adapter) Can() []server.Can { return []server.Can{{Kind: "go", Duties: agent.Duties}} }
+func (a *Adapter) Can() []server.Can { return []server.Can{{Kind: "code", Duties: agent.Duties}} }
 
 // Prepare makes the folders, and removes what earlier runs left behind.
 func (a *Adapter) Prepare(ctx context.Context) error {

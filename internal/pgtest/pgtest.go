@@ -139,6 +139,9 @@ func URL(t testing.TB) string {
 	})
 	u, _ := url.Parse(b)
 	u.Path = "/" + name
+	// Every connection to a new database starts cold, which costs the database far
+	// more than the queries do. A test needs few.
+	u.RawQuery = "pool_max_conns=4"
 	return u.String()
 }
 

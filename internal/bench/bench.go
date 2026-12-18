@@ -20,7 +20,8 @@ import (
 
 	"balto/internal/agent"
 	"balto/internal/box"
-	"balto/internal/gocode"
+	"balto/internal/code"
+	"balto/internal/kind"
 	m "balto/internal/machine"
 	"balto/internal/mcp"
 	"balto/internal/server"
@@ -28,13 +29,14 @@ import (
 )
 
 type Bench struct {
-	job   server.Job
-	env   worker.Env
-	owner string
-	dir   string // holds work, which agents see, and git, which they do not
-	files *box.Folder
-	box   *box.Container
-	conf  gocode.Config
+	job    server.Job
+	env    worker.Env
+	owner  string
+	dir    string // holds work, which agents see, and git, which they do not
+	files  *box.Folder
+	box    *box.Container
+	image  string      // built from the inputs as they were given, whatever the agent does to them
+	recipe code.Recipe // how the project is built and tested
 
 	view     server.PieceView
 	start    string   // the tree that the agent's work is compared with
@@ -88,6 +90,12 @@ func Open(ctx context.Context, dir, owner string, job server.Job, env worker.Env
 	if err = json.Unmarshal(a.Result, &b.view); err != nil {
 		return
 	}
+	if job.Duty == m.Setup {
+		return // it reads the project as it is, and tries environments of its own
+	}
+	if b.recipe, err = code.ParseRecipe(b.view.Recipe); err != nil {
+		return b, fmt.Errorf("the project has no usable recipe: %w", err)
+	}
 	patch := b.view.Stub
 	if len(b.view.Solution) > 0 && job.Duty != m.Build {
 		if patch, err = patchOf(b.view.Solution); err != nil {
@@ -105,7 +113,7 @@ func Open(ctx context.Context, dir, owner string, job server.Job, env worker.Env
 		}
 	}
 	for _, t := range slices.Concat(b.view.Examples, b.view.Tests) {
-		var c gocode.TestCase
+		var c code.TestCase
 		if err = json.Unmarshal(t.Body, &c); err != nil {
 			return
 		}
@@ -141,7 +149,7 @@ func (b *Bench) Close() {
 func (b *Bench) Done() bool { return b.done }
 
 func patchOf(raw json.RawMessage) (string, error) {
-	var s gocode.Solution
+	var s code.Solution
 	err := json.Unmarshal(raw, &s)
 	return s.Patch, err
 }
@@ -186,17 +194,41 @@ func (b *Bench) diff(ctx context.Context, without ...string) (string, error) {
 	return b.git(ctx, nil, args...)
 }
 
-// container starts the job's container the first time it is needed.
+// container starts the job's container the first time it is needed. Its image is
+// built from the inputs as they were given, so that nothing the agent changes gets
+// to the internet.
 func (b *Bench) container(ctx context.Context) (*box.Container, error) {
 	if b.box != nil {
 		return b.box, nil
 	}
+	if b.image == "" {
+		b.env.Doing("building the environment")
+		given := filepath.Join(b.dir, "inputs")
+		for _, p := range b.recipe.Inputs {
+			body, err := b.git(ctx, nil, "show", b.start+":"+p)
+			if err != nil {
+				return nil, err
+			}
+			to := filepath.Join(given, filepath.FromSlash(p))
+			if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
+				return nil, err
+			}
+			if err := os.WriteFile(to, []byte(body), 0o600); err != nil {
+				return nil, err
+			}
+		}
+		image, err := code.Image(ctx, given, b.recipe)
+		if err != nil {
+			return nil, err
+		}
+		b.image = image
+	}
 	b.env.Doing("starting a container")
-	c, conf, err := gocode.Box(ctx, b.owner, b.work(), true)
+	c, err := code.Start(ctx, b.owner, b.image, b.work(), b.recipe, true)
 	if err != nil {
 		return nil, err
 	}
-	b.box, b.conf = c, conf
+	b.box = c
 	return c, nil
 }
 
@@ -248,6 +280,10 @@ func (b *Bench) call(ctx context.Context, tool string, args json.RawMessage) (st
 		return b.submitResult(ctx)
 	case "submit_break":
 		return b.submitBreak(ctx, args)
+	case "try_environment":
+		return b.tryEnvironment(ctx, args)
+	case "submit_recipe":
+		return b.submitRecipe(ctx, args)
 	case "submit_wrong_answers":
 		if len(b.broken) == 0 {
 			return "", no("there is nothing to hand in yet; use submit_break for each requirement first")
@@ -316,8 +352,11 @@ func (b *Bench) change(ctx context.Context, tool string, args json.RawMessage) (
 		return "", no("%s was given to you, and cannot be changed", name)
 	}
 	if b.tester() {
-		if !strings.HasSuffix(name, "_test.go") {
-			return "", no("you write tests, and nothing else: %s is not a _test.go file", name)
+		if !b.recipe.IsTest(name) {
+			return "", no("you write tests, and nothing else: %s is not a test file. Test files are named like %s", name, strings.Join(b.recipe.Tests, " or "))
+		}
+		if name == b.recipe.Canary.File {
+			return "", no("%s is where the server puts a test of its own; use another file", name)
 		}
 		if _, err := b.git(ctx, nil, "cat-file", "-e", b.start+":"+name); err == nil {
 			return "", no("%s is already part of the project; put your tests in a new file", name)
@@ -354,7 +393,7 @@ func (b *Bench) run(ctx context.Context, args json.RawMessage) (string, error) {
 		return "", err
 	}
 	b.env.Doing("running " + strings.Join(strings.Fields(in.Command), " "))
-	r, err := c.Exec(ctx, runLimit, runOutput, "bash", "-c", in.Command)
+	r, err := c.Exec(ctx, runLimit, runOutput, "sh", "-c", in.Command)
 	if err != nil {
 		return "", err
 	}
@@ -409,7 +448,7 @@ func (b *Bench) piece(args json.RawMessage) (string, error) {
 func brief(tests []server.TestCase) []server.TestCase {
 	out := slices.Clone(tests)
 	for i, t := range out {
-		var c gocode.TestCase
+		var c code.TestCase
 		json.Unmarshal(t.Body, &c)
 		out[i].Body, _ = json.Marshal(map[string]string{"file": c.File, "test": c.Test})
 	}
@@ -458,8 +497,8 @@ func (b *Bench) quick(ctx context.Context, patch string) error {
 	if err != nil {
 		return err
 	}
-	b.env.Doing("checking that it compiles")
-	problem, err := gocode.Quick(ctx, c, b.files, gocode.Paths(patch))
+	b.env.Doing("running the project's check")
+	problem, err := code.Check(ctx, c, b.recipe)
 	if err == nil && problem != "" {
 		err = no("%s", problem)
 	}
@@ -475,7 +514,7 @@ func (b *Bench) submitPlan(ctx context.Context, args json.RawMessage) (string, e
 	if err != nil {
 		return "", err
 	}
-	if err := gocode.CheckPatch(patch); err != nil {
+	if err := code.CheckPatch(patch, b.recipe); err != nil {
 		return "", no("%v", err)
 	}
 	if err := b.quick(ctx, patch); err != nil {
@@ -495,23 +534,44 @@ func (b *Bench) submitResult(ctx context.Context) (string, error) {
 	} else if now == b.found && !b.view.Finishing { // the pieces it was split into may have done it all
 		return "", no("you have not built anything yet")
 	}
-	if err := gocode.CheckPatch(patch); err != nil {
+	if err := code.CheckPatch(patch, b.recipe); err != nil {
 		return "", no("%v", err)
 	}
 	if err := b.quick(ctx, patch); err != nil {
 		return "", err
 	}
-	return b.send("submit_result", map[string]any{"solution": gocode.Solution{Patch: patch}})
+	return b.send("submit_result", map[string]any{"solution": code.Solution{Patch: patch}})
 }
 
 // testCase reads a test from the folder.
-func (b *Bench) testCase(file, test string) (gocode.TestCase, error) {
+func (b *Bench) testCase(file, test string) (code.TestCase, error) {
 	file = path.Clean("/" + file)[1:]
 	source, err := b.files.ReadAll(file)
 	if err != nil {
-		return gocode.TestCase{}, no("%v", err)
+		return code.TestCase{}, no("%v", err)
 	}
-	return gocode.TestCase{File: file, Test: test, Source: source, Set: b.job.Attempt}, nil
+	t := code.TestCase{File: file, Test: test, Source: source, Set: b.job.Attempt}
+	raw, _ := json.Marshal(t)
+	if _, err := code.ParseTest(raw); err != nil {
+		return t, no("%v", err)
+	}
+	if !b.recipe.IsTest(file) {
+		return t, no("%s is not a test file. Test files are named like %s", file, strings.Join(b.recipe.Tests, " or "))
+	}
+	return t, nil
+}
+
+// one runs one test in the folder.
+func (b *Bench) one(ctx context.Context, file, test string) (kind.Outcome, error) {
+	c, err := b.container(ctx)
+	if err != nil {
+		return kind.Outcome{}, err
+	}
+	o, err := code.One(ctx, c, b.recipe, file, test)
+	if o.Failure == kind.Slow {
+		b.box = nil // the next command gets a new one
+	}
+	return o, err
 }
 
 type handedTest struct {
@@ -532,7 +592,7 @@ func (b *Bench) submitTests(ctx context.Context, args json.RawMessage) (string, 
 	if err := json.Unmarshal(args, &in); err != nil {
 		return "", err
 	}
-	out, dirs, names := []map[string]any{}, []string{}, []string{}
+	out := []map[string]any{}
 	for _, t := range in.Tests {
 		c, err := b.testCase(t.File, t.Test)
 		if err != nil {
@@ -543,26 +603,21 @@ func (b *Bench) submitTests(ctx context.Context, args json.RawMessage) (string, 
 			one["kind"] = t.Kind
 		}
 		out = append(out, one)
-		if d := "./" + path.Dir(c.File); !slices.Contains(dirs, d) {
-			dirs = append(dirs, d)
-		}
-		names = append(names, t.Test)
 	}
 	if len(in.Tests) > 0 {
-		c, err := b.container(ctx)
-		if err != nil {
-			return "", err
+		// With the tests in place, the project must still pass its check.
+		if err := b.quick(ctx, ""); err != nil {
+			return "", no("with your tests in place: %v", err)
 		}
 		b.env.Doing("trying the tests")
-		r, err := gocode.Test(ctx, c, runLimit, append(append([]string{"-count", "1", "-run", "^(" + strings.Join(names, "|") + ")$"}, b.conf.Flags...), dirs...)...)
-		if err != nil {
-			return "", no("%v", err)
-		}
 		for i, t := range in.Tests {
-			o := r.Of(path.Dir(path.Clean("/" + t.File)[1:]), t.Test, 1)[0]
+			o, err := b.one(ctx, path.Clean("/" + t.File)[1:], t.Test)
+			if err != nil {
+				return "", err
+			}
 			switch {
-			case o.Failure == "does not compile" || o.Got == "it did not finish":
-				return "", no("%s: %s\n%s", t.Test, o.Failure, o.Got)
+			case o.Failure == kind.Slow:
+				return "", no("%s did not finish:\n%s", t.Test, o.Got)
 			case o.Failure == "" && !b.solution && !t.StaysTrue && !b.view.Finishing:
 				return "", no("%s already passes, although the feature is not there yet, so it proves nothing. Make it fail without the feature, or set stays_true if it guards something that must not change.", t.Test)
 			case o.Failure == "" && !b.solution:
@@ -608,17 +663,12 @@ func (b *Bench) submitBreak(ctx context.Context, args json.RawMessage) (string, 
 	if strings.TrimSpace(change) == "" {
 		return "", no("you have not changed anything apart from the proof")
 	}
-	c, err := b.container(ctx)
-	if err != nil {
-		return "", err
-	}
 	try := func() (string, string, error) {
-		r, err := gocode.Test(ctx, c, runLimit, append(append([]string{"-count", "1", "-run", "^" + proof.Test + "$"}, b.conf.Flags...), "./"+path.Dir(proof.File))...)
-		if err != nil {
-			return "", "", no("%v", err)
-		}
-		o := r.Of(path.Dir(proof.File), proof.Test, 1)[0]
-		return o.Failure, o.Got, nil
+		o, err := b.one(ctx, proof.File, proof.Test)
+		return o.Failure, o.Got, err
+	}
+	if err := b.quick(ctx, change); err != nil {
+		return "", no("with your change, the project must still pass its check: %v", err)
 	}
 	b.env.Doing("trying the change")
 	failure, got, err := try()
@@ -627,9 +677,6 @@ func (b *Bench) submitBreak(ctx context.Context, args json.RawMessage) (string, 
 	}
 	if failure == "" {
 		return "", no("the proof passes with your change in place, so it does not show that anything is broken")
-	}
-	if failure == "does not compile" {
-		return "", no("it must still compile:\n%s", got)
 	}
 
 	// The whole work with the change in it, as a patch on the base commit.
@@ -651,7 +698,7 @@ func (b *Bench) submitBreak(ctx context.Context, args json.RawMessage) (string, 
 	if failure != "" {
 		return "", no("the folder is back as it was, and the proof fails there too, so it is the proof that is wrong:\n%s", got)
 	}
-	b.broken = append(b.broken, map[string]any{"requirement": in.Requirement, "solution": gocode.Broken{Patch: whole, Why: in.Why, Proof: proof}})
+	b.broken = append(b.broken, map[string]any{"requirement": in.Requirement, "solution": code.Broken{Patch: whole, Why: in.Why, Proof: proof}})
 	return fmt.Sprintf("Kept change %d. The folder is back as it was, ready for the next one.", len(b.broken)), nil
 }
 
@@ -717,3 +764,66 @@ func (b *Bench) restore(ctx context.Context) error {
 
 // ErrNotCode is returned for jobs that a bench cannot help with.
 var ErrNotCode = errors.New("this job is not about code")
+
+// tryEnvironment builds an image as a recipe would, and runs one command in it
+// with the project's files, which are read-only there, as they are when tests run.
+func (b *Bench) tryEnvironment(ctx context.Context, args json.RawMessage) (string, error) {
+	var in struct {
+		code.Recipe
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal(args, &in); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(in.Dockerfile) == "" || strings.TrimSpace(in.Command) == "" {
+		return "", no("give a dockerfile and a command")
+	}
+	b.env.Doing("building an environment")
+	image, err := code.Image(ctx, b.work(), in.Recipe)
+	if code.IsBuild(err) {
+		return "", no("%v", err)
+	} else if err != nil {
+		return "", err
+	}
+	c, err := code.Start(ctx, b.owner, image, b.work(), in.Recipe, false)
+	if err != nil {
+		return "", no("%v", err)
+	}
+	defer c.Close()
+	b.env.Doing("running " + strings.Join(strings.Fields(in.Command), " "))
+	r, err := c.Exec(ctx, runLimit, runOutput, "sh", "-c", in.Command)
+	switch {
+	case err != nil:
+		return "", err
+	case r.TimedOut:
+		return "", no("%s\nstopped: it took longer than %s", r.Output, runLimit)
+	case r.Exit != 0:
+		return "", no("%s\nexit code %d", r.Output, r.Exit)
+	case r.Output == "":
+		return "no output", nil
+	}
+	return r.Output, nil
+}
+
+// submitRecipe proves a recipe here first, as the server will, so that the agent
+// can put it right before handing it in.
+func (b *Bench) submitRecipe(ctx context.Context, args json.RawMessage) (string, error) {
+	var in struct {
+		Recipe  json.RawMessage `json:"recipe"`
+		Failing string          `json:"failing"`
+	}
+	if err := json.Unmarshal(args, &in); err != nil {
+		return "", err
+	}
+	b.env.Doing("trying the recipe as the server will")
+	problem, failing, err := code.ProveDir(ctx, b.owner, b.work(), in.Recipe)
+	switch {
+	case err != nil:
+		return "", err
+	case problem != "":
+		return "", no("%s", problem)
+	case failing != "" && strings.TrimSpace(in.Failing) == "":
+		return "", no("%s\n\nIf the project itself is broken, and not your recipe, hand it in with failing, and say what is wrong.", failing)
+	}
+	return b.send("submit_recipe", in)
+}

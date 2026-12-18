@@ -537,7 +537,7 @@ func (x *Model) projects() {
 
 func (x *Model) newProject() {
 	x.dialog = &dialog{title: "New project", labels: []string{"Name", "Folder"}, fields: make([]editor, 2), verb: "create",
-		body: wrapped("The folder is a Go repository. Balto works on a copy, and lands finished work on its main branch.", 56, muted),
+		body: wrapped("The folder is a Git repository, in any language. Balto works on a copy, and lands finished work on its main branch.", 56, muted),
 		done: func(d *dialog) tea.Cmd {
 			q := server.ProjectRequest{Name: strings.TrimSpace(d.fields[0].String()), Repo: strings.TrimSpace(d.fields[1].String()), Trunk: "main"}
 			if q.Name == "" || q.Repo == "" {

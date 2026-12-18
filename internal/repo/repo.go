@@ -102,6 +102,16 @@ func (s *Store) Has(ctx context.Context, project int64, commit, path string) boo
 	return path == "." || git(ctx, s.path(project), io.Discard, "cat-file", "-e", commit+":"+path) == nil
 }
 
+// ID returns the object that a path names in a commit, or "" if there is none.
+func (s *Store) ID(ctx context.Context, project int64, commit, path string) string {
+	var out strings.Builder
+	path = strings.Trim(filepath.ToSlash(filepath.Clean(path)), "/")
+	if git(ctx, s.path(project), &out, "rev-parse", "--verify", "--quiet", commit+":"+path) != nil {
+		return ""
+	}
+	return strings.TrimSpace(out.String())
+}
+
 // Again fetches a project's trunk once more.
 func (s *Store) Again(ctx context.Context, project int64) (string, error) {
 	s.mu.Lock()

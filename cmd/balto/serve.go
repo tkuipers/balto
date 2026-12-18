@@ -19,7 +19,7 @@ import (
 	"balto/internal/box"
 	"balto/internal/claude"
 	"balto/internal/client"
-	"balto/internal/gocode"
+	"balto/internal/code"
 	"balto/internal/kind"
 	m "balto/internal/machine"
 	"balto/internal/repo"
@@ -130,7 +130,7 @@ func serve(ctx context.Context, addr string) error {
 		slog.Warn("cannot clean up old containers; code cannot be tested without Docker", "error", err)
 	}
 	s := server.New(db, server.Config{Repos: repos, JobLimit: time.Hour, RunLease: 2 * time.Hour,
-		Kinds: map[string]kind.Kind{"go": &gocode.Kind{Repos: repos, Owner: owner, Dir: filepath.Join(dataDir(), "testing")}}})
+		Kinds: map[string]kind.Kind{"code": &code.Kind{Repos: repos, Owner: owner, Dir: filepath.Join(dataDir(), "testing")}}})
 	if err := s.Recover(ctx); err != nil {
 		return err
 	}
@@ -234,6 +234,7 @@ type workerConfig struct {
 	Models   []m.Model `json:"models"`
 	Scenario string    `json:"scenario"` // rules that make the fake agent go wrong
 	ThinkMS  int       `json:"think_ms"` // how long the fake agent pretends to think
+	PollMS   int       `json:"poll_ms"`  // how often it asks for work; default 1000
 
 	Agent  string `json:"agent"`               // fake, or claude for Claude Code
 	Effort string `json:"effort"`              // for Claude Code: low, medium, high, xhigh or max
@@ -281,7 +282,7 @@ func runWorker(ctx context.Context, path string) error {
 	default:
 		return fmt.Errorf("%s: an agent is fake or claude, not %q", path, c.Agent)
 	}
-	w := &worker.Worker{Client: &client.Client{Base: c.Server, Token: c.Token, HTTP: &http.Client{}}, Models: c.Models, Adapter: adapter, Slots: c.Slots}
+	w := &worker.Worker{Client: &client.Client{Base: c.Server, Token: c.Token, HTTP: &http.Client{}}, Models: c.Models, Adapter: adapter, Slots: c.Slots, Poll: time.Duration(c.PollMS) * time.Millisecond}
 	slog.Info("worker starting", "server", c.Server, "agent", c.Agent, "slots", c.Slots)
 	return w.Run(ctx)
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -28,7 +29,9 @@ type work struct {
 	Attempt           *int64
 	TestsAttempt      *int64
 	Lease             int
-	finishing         bool // its pieces have landed, so its tests may already pass without it
+	finishing         bool   // its pieces have landed, so its tests may already pass without it
+	recipeBase        string // the commit that the project's recipe was proved on
+	failing           string // for a recipe: what its agent says is wrong with the project itself
 
 	kind     kind.Kind
 	ground   kind.Ground
@@ -67,11 +70,27 @@ func (s *Server) TestStep(ctx context.Context) (bool, error) {
 	if lander, ok := w.kind.(kind.Lander); ok && w.Purpose == "landing" {
 		return true, s.land(ctx, w, lander)
 	}
-	f, err := w.run(ctx, s.cfg.LandingRepeats)
+	if w.Purpose == "proving" {
+		return true, s.prove(ctx, w)
+	}
+	f, err := w.run(ctx, s.cfg.LandingRepeats, s.cfg.Breaks)
 	if err != nil {
-		return true, errors.Join(err, s.later(ctx, w, s.cfg.Retry))
+		return true, s.notRun(ctx, w, err)
 	}
 	return true, s.finishRun(ctx, w, f)
+}
+
+// notRun puts off a run that could not be done. If the recipe no longer works, the
+// project's setup is done again first.
+func (s *Server) notRun(ctx context.Context, w *work, err error) error {
+	var broken *kind.RecipeFault
+	if errors.As(err, &broken) {
+		err = s.waitForSetup(ctx, w, "the way the project is built and tested no longer works: "+broken.Detail)
+	}
+	if errors.Is(err, errWaits) {
+		return nil
+	}
+	return errors.Join(err, s.later(ctx, w, s.cfg.Retry))
 }
 
 // later gives up on a run for now. The machinery failed, not the work, so it is tried again after a while.
@@ -84,14 +103,26 @@ func (s *Server) later(ctx context.Context, w *work, wait time.Duration) error {
 
 var errIdle = errors.New("no test run is waiting")
 
+// claimRun takes the oldest test run that may start. Nothing but a recipe's proof
+// is tested while a project's recipe is being worked out, and a project lands one
+// piece at a time, in the order they became ready. One server claims one run at a
+// time, so what another claim has just taken is always seen.
 func (s *Server) claimRun(ctx context.Context) (*work, error) {
+	s.claiming.Lock()
+	defer s.claiming.Unlock()
 	var w *work
 	err := s.db.Tx(ctx, "test claim", func(tx pgx.Tx) error {
 		w = &work{}
 		now := s.now()
 		err := tx.QueryRow(ctx, `update test_runs set status = 'running', lease = lease + 1, lease_until = $2 where id = (
 				select t.id from test_runs t join pieces p on p.id = t.piece_id join runs r on r.id = p.run_id
-				where r.status = 'active' and (t.status = 'queued' or (t.status = 'running' and t.lease_until <= $1))
+				where (r.status = 'active' or (r.status = 'planning' and p.kind = 'setup'))
+					and (t.status = 'queued' or (t.status = 'running' and t.lease_until <= $1))
+					and (t.purpose = 'proving' or not exists (select from pieces q join runs u on u.id = q.run_id
+						where u.project_id = r.project_id and q.kind = 'setup' and q.state not in ('accepted', 'withdrawn')))
+					and (t.purpose <> 'landing' or not exists (select from test_runs o join pieces q on q.id = o.piece_id join runs u on u.id = q.run_id
+						where u.project_id = r.project_id and o.purpose = 'landing' and o.id <> t.id and o.status in ('queued', 'running')
+							and ((o.id < t.id and u.status = 'active') or (o.status = 'running' and o.lease_until > $1))))
 				order by t.id limit 1 for no key update of t skip locked)
 			returning id, piece_id, result_id, purpose, attempt_id, tests_attempt, lease`, now, now.Add(s.cfg.RunLease)).
 			Scan(&w.ID, &w.Piece, &w.Result, &w.Purpose, &w.Attempt, &w.TestsAttempt, &w.Lease)
@@ -111,9 +142,11 @@ func (s *Server) claimRun(ctx context.Context) (*work, error) {
 
 func (s *Server) load(ctx context.Context, tx pgx.Tx, w *work) error {
 	var work string
-	err := tx.QueryRow(ctx, `select r.solution, j.kind, j.id, p.base, p.stub, exists (select from pieces where parent_id = p.id and state <> 'withdrawn')
+	err := tx.QueryRow(ctx, `select r.solution, r.failing, j.kind, j.id, p.base, p.stub, exists (select from pieces where parent_id = p.id and state <> 'withdrawn'),
+			j.recipe_base, (select solution from results where id = j.recipe_id)
 		from results r join pieces p on p.id = r.piece_id
-		join runs u on u.id = p.run_id join projects j on j.id = u.project_id where r.id = $1`, w.Result).Scan(&w.solution, &work, &w.ground.Project, &w.ground.Base, &w.ground.Empty, &w.finishing)
+		join runs u on u.id = p.run_id join projects j on j.id = u.project_id where r.id = $1`, w.Result).Scan(&w.solution, &w.failing, &work, &w.ground.Project, &w.ground.Base, &w.ground.Empty, &w.finishing,
+		&w.recipeBase, &w.ground.Recipe)
 	if err != nil {
 		return err
 	}
@@ -153,10 +186,10 @@ func (s *Server) load(ctx context.Context, tx pgx.Tx, w *work) error {
 
 // run does the work without touching the database. An error means that the tests
 // could not be run, and says nothing about the work.
-func (w *work) run(ctx context.Context, landingRepeats int) (findings, error) {
+func (w *work) run(ctx context.Context, landingRepeats, breaks int) (findings, error) {
 	f := findings{results: map[int64]kind.Outcome{}, unfit: map[int64]bool{}}
 	if w.Purpose == "breaking" {
-		return f, w.breaks(ctx, &f)
+		return f, w.breaks(ctx, &f, breaks)
 	}
 	if w.Purpose != "landing" {
 		var err error
@@ -165,7 +198,8 @@ func (w *work) run(ctx context.Context, landingRepeats int) (findings, error) {
 		}
 	}
 	if w.Purpose == "testing" {
-		problem, err := w.kind.Inspect(ctx, w.ground, w.solution)
+		// The quick check here; every test of the project runs only before landing.
+		problem, err := w.kind.Check(ctx, w.ground, w.solution)
 		if err != nil {
 			return f, err
 		}
@@ -204,26 +238,51 @@ func (w *work) run(ctx context.Context, landingRepeats int) (findings, error) {
 }
 
 // breaks makes sure that each of a late breaker's changes really breaks something,
-// and that the tests notice it.
-func (w *work) breaks(ctx context.Context, f *findings) error {
+// and that the tests notice it. The changes are tried side by side, n at a time.
+func (w *work) breaks(ctx context.Context, f *findings, n int) error {
+	type tried struct {
+		problem string
+		missed  bool
+		err     error
+	}
+	out := make([]tried, len(w.wrong))
+	room := make(chan struct{}, max(n, 1))
+	var wg sync.WaitGroup
 	for i, b := range w.wrong {
-		problem, err := w.kind.Proves(ctx, w.ground, w.solution, b.Solution)
-		if err != nil {
-			return err
+		wg.Go(func() {
+			room <- struct{}{}
+			defer func() { <-room }()
+			t := &out[i]
+			if t.problem, t.err = w.kind.Proves(ctx, w.ground, w.solution, b.Solution); t.err != nil || t.problem != "" {
+				return
+			}
+			runs, err := w.kind.Run(ctx, w.ground, b.Solution, w.bodies, 1)
+			if t.err = err; err != nil {
+				return
+			}
+			if slices.ContainsFunc(runs, func(r []kind.Outcome) bool { return failed(r).Failure == kind.Rigged }) {
+				t.problem = "it stops tests from failing at all"
+				return
+			}
+			t.missed = !slices.ContainsFunc(runs, func(r []kind.Outcome) bool { return failed(r).Failure != "" })
+		})
+	}
+	wg.Wait()
+	for _, t := range out {
+		if t.err != nil {
+			return t.err
 		}
-		if problem != "" {
-			f.unbroken = fmt.Sprintf("change %d, for requirement %d: %s", i+1, b.Requirement, problem)
+	}
+	for i, t := range out {
+		if t.problem != "" {
+			f.unbroken = fmt.Sprintf("change %d, for requirement %d: %s", i+1, w.wrong[i].Requirement, t.problem)
 			return nil
 		}
 	}
-	// All of them are tried, so that the tests can be mended in one go.
+	// All of them are reported, so that the tests can be mended in one go.
 	var missed []string
-	for _, b := range w.wrong {
-		runs, err := w.kind.Run(ctx, w.ground, b.Solution, w.bodies, 1)
-		if err != nil {
-			return err
-		}
-		if slices.ContainsFunc(runs, func(r []kind.Outcome) bool { return failed(r).Failure != "" }) {
+	for i, b := range w.wrong {
+		if !out[i].missed {
 			continue
 		}
 		if len(missed) == 0 {
@@ -280,6 +339,13 @@ func (w *work) testTheTests(ctx context.Context, f *findings) (string, error) {
 		rejected := false
 		for j, t := range w.tests {
 			first, second := runs[j][0].Failure, runs[j][1].Failure
+			if first == kind.Rigged || second == kind.Rigged {
+				if !audit {
+					return fmt.Sprintf("with test %d in place, no test can fail any more: tests must not change how tests are run", t.ID), nil
+				}
+				f.unfit[t.ID] = true
+				continue
+			}
 			if first != second {
 				if !audit {
 					return fmt.Sprintf("test %d gives different results when repeated", t.ID), nil
@@ -356,7 +422,7 @@ func (s *Server) finishRun(ctx context.Context, w *work, f findings) error {
 			ev.Event.Kind = m.BreaksCaught
 		case w.Purpose == "landing" && f.failed != "":
 			ev.Event.Kind = m.LandingFailed
-			ev.Reason = "repeating the tests before landing: " + f.failed
+			ev.Reason = "before landing: " + f.failed
 		case w.Purpose == "landing":
 			ev.Event.Kind = m.LandingPassed
 			if _, err := tx.Exec(ctx, "update landings set status = 'landed' where piece_id = $1 and status in ('pending', 'blocked')", w.Piece); err != nil {

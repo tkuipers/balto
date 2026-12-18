@@ -69,7 +69,7 @@ func TestLateTestRuns(t *testing.T) {
 	}
 	finish := func(w *work) {
 		t.Helper()
-		f, err := w.run(ctx, 1)
+		f, err := w.run(ctx, 1, 1)
 		ok(err)
 		ok(s.finishRun(ctx, w, f))
 	}

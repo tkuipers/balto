@@ -187,6 +187,14 @@ func Work(j server.Job, do string, call Call, wait func() error) error {
 	}
 
 	switch j.Duty {
+	case m.Setup:
+		recipe := object{"dockerfile": "FROM scratch", "inputs": []string{}, "check": "true", "test_one": "run {file} {name}", "test_all": "run all",
+			"tests": []string{"*.test"}, "canary": object{"file": "canary.test", "source": "passes fails", "pass": "passes", "fail": "fails"}}
+		if bad {
+			recipe["test_all"] = "true"
+		}
+		return must(nil, "submit_recipe", object{"recipe": recipe})
+
 	case m.Design:
 		if do == DoSplit && !v.Finishing && len(tested) >= 2 {
 			return must(nil, "submit_split", split(v.Spec, tested))

@@ -27,7 +27,7 @@ func (s *Server) CreateProject(ctx context.Context, name string) (id int64, err 
 	return s.AddProject(ctx, ProjectRequest{Name: name})
 }
 
-// ProjectRequest describes a new project. With a repository, it is about Go code.
+// ProjectRequest describes a new project. With a repository, it is about code.
 type ProjectRequest struct {
 	Name  string `json:"name"`
 	Repo  string `json:"repo,omitempty"`
@@ -42,7 +42,7 @@ func (s *Server) AddProject(ctx context.Context, q ProjectRequest) (id int64, er
 		q.Trunk = "main"
 	}
 	if q.Repo != "" {
-		if work = "go"; s.cfg.Repos == nil {
+		if work = "code"; s.cfg.Repos == nil {
 			return 0, refuse("bad_request", "this server has nowhere to keep repositories")
 		}
 	}
@@ -365,7 +365,11 @@ func (s *Server) Piece(ctx context.Context, id int64) (d PieceDetail, err error)
 		} else if sp != nil {
 			d.SplitReason = sp.Reason
 		}
-		if d.State == m.Accepted {
+		if d.State == m.Accepted && p.Kind == "setup" {
+			if err := tx.QueryRow(ctx, "select solution from results where id = $1", p.ResultID).Scan(&d.Solution); err != nil {
+				return err
+			}
+		} else if d.State == m.Accepted {
 			d.Description = &Description{}
 			if err := tx.QueryRow(ctx, `select d.summary, d.body, d.facts, r.solution from descriptions d join results r on r.id = d.result_id where d.id = $1`, p.DescID).
 				Scan(&d.Description.Summary, &d.Description.Body, &d.Facts, &d.Solution); err != nil {

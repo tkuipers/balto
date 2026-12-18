@@ -3,6 +3,8 @@ package store_test
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -20,8 +22,45 @@ func TestMigrateTwice(t *testing.T) {
 	}
 	var n int
 	db.Pool.QueryRow(ctx, "select count(*) from migrations").Scan(&n)
-	if n != 7 {
+	if n != 8 {
 		t.Fatalf("%d migrations", n)
+	}
+}
+
+// A database made before Balto knew any project but Go keeps its projects.
+func TestOldDatabaseMigrates(t *testing.T) {
+	db, _ := pgtest.DB(t)
+	ctx := context.Background()
+	if _, err := db.Pool.Exec(ctx, "drop schema public cascade; create schema public; create table migrations (name text primary key)"); err != nil {
+		t.Fatal(err)
+	}
+	files, _ := filepath.Glob("migrations/*.sql")
+	for _, f := range files[:7] {
+		b, err := os.ReadFile(f)
+		if err == nil {
+			_, err = db.Pool.Exec(ctx, string(b)+";\ninsert into migrations values ('"+filepath.ToSlash(f)+"')")
+		}
+		if err != nil {
+			t.Fatal(f, err)
+		}
+	}
+	if _, err := db.Pool.Exec(ctx, `
+		insert into projects (name, created_at, kind, repo) values ('old', now(), 'go', '/somewhere'), ('toys', now(), 'toy', '');
+		insert into workers (name, token_hash, created_at) values ('w', 'x', now());
+		insert into worker_can values (1, 'go', '')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var kinds, can string
+	db.Pool.QueryRow(ctx, "select string_agg(kind, ' ' order by id) from projects").Scan(&kinds)
+	db.Pool.QueryRow(ctx, "select kind from worker_can").Scan(&can)
+	if kinds != "code toy" || can != "code" {
+		t.Fatalf("%q %q", kinds, can)
+	}
+	if _, err := db.Pool.Exec(ctx, "update projects set kind = 'go'"); err == nil {
+		t.Fatal("a project can still be about Go alone")
 	}
 }
 

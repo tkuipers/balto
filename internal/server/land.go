@@ -18,7 +18,7 @@ import (
 // written before the push, so whatever happens in between, the next try finds out
 // whether the commit arrived, and never pushes it twice.
 func (s *Server) land(ctx context.Context, w *work, l kind.Lander) error {
-	retry := func(err error) error { return errors.Join(err, s.later(ctx, w, s.cfg.Retry)) }
+	retry := func(err error) error { return s.notRun(ctx, w, err) }
 
 	done, err := s.arrived(ctx, w, l)
 	if err != nil {
@@ -37,10 +37,29 @@ func (s *Server) land(ctx context.Context, w *work, l kind.Lander) error {
 	}
 	rebased := on.Base != w.ground.Base
 	w.ground, w.solution = on, moved
-	f, err := w.run(ctx, s.cfg.LandingRepeats)
-	if err == nil && f.failed == "" && rebased {
+	if p, ok := w.kind.(kind.Prover); ok {
+		then, err := p.Inputs(ctx, w.ground.Project, w.recipeBase, w.ground.Recipe)
+		if err != nil {
+			return retry(err)
+		}
+		now, err := p.Inputs(ctx, w.ground.Project, w.ground.Base, w.ground.Recipe)
+		if err != nil {
+			return retry(err)
+		}
+		if then != now {
+			return retry(s.waitForSetup(ctx, w, "the files that the project's environment is built from have changed since its recipe was proved"))
+		}
+	}
+	f, err := w.run(ctx, s.cfg.LandingRepeats, s.cfg.Breaks)
+	if err == nil && f.failed == "" {
+		// Every test of the project, and its check, with the work in it.
 		var problem string
-		if problem, err = w.kind.Inspect(ctx, w.ground, w.solution); problem != "" {
+		problem, err = w.kind.Inspect(ctx, w.ground, w.solution)
+		var fault *kind.ProjectFault
+		if errors.As(err, &fault) {
+			return retry(s.waitForSetup(ctx, w, "without any work on it, the project's newest commit fails its own checks or tests: "+fault.Detail))
+		}
+		if problem != "" {
 			f.failed, f.detail = problem, problem
 		}
 	}
@@ -90,6 +109,25 @@ func (s *Server) land(ctx context.Context, w *work, l kind.Lander) error {
 	}
 	return s.finishRun(ctx, w, findings{results: f.results})
 }
+
+// waitForSetup makes the project work out its recipe again, unless that is already
+// happening, and puts the landing back in the queue, where it waits for that.
+func (s *Server) waitForSetup(ctx context.Context, w *work, why string) error {
+	err := s.mine(ctx, w, "set up again", func(tx pgx.Tx, p *engine.Piece) error {
+		if _, err := s.setupFor(ctx, tx, p.ProjectID, p.RunID, true, why); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, "update test_runs set status = 'queued' where id = $1", w.ID)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	return errWaits
+}
+
+// errWaits means that a test run has gone back in the queue, and nothing failed.
+var errWaits = errors.New("it waits")
 
 // arrived reports whether an earlier try got its commit onto the trunk.
 func (s *Server) arrived(ctx context.Context, w *work, l kind.Lander) (bool, error) {
