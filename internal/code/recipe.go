@@ -30,7 +30,7 @@ type Recipe struct {
 	Inputs     []string          `json:"inputs"`     // the files that the Dockerfile copies in, and nothing else
 	Services   []box.Service     `json:"services,omitempty"`
 	Env        map[string]string `json:"env,omitempty"`
-	Caches     []string          `json:"caches,omitempty"` // folders of the image that commands may write to; each container has its own copy
+	Caches     []string          `json:"caches,omitempty"` // folders of the image that commands may write to; kept from one container to the next, so that nothing is built twice
 	Check      string            `json:"check,omitempty"`  // a quick command, such as formatting and compiling
 	TestOne    string            `json:"test_one"`         // runs one test: {file}, {dir} and {name} are filled in
 	TestAll    string            `json:"test_all"`
@@ -200,8 +200,13 @@ func Box(ctx context.Context, owner, dir string, r Recipe, writable bool) (*box.
 
 // Start starts a container from an image that a recipe made.
 func Start(ctx context.Context, owner, image, dir string, r Recipe, writable bool) (*box.Container, error) {
+	// A cache belongs to an image, so that new tools or dependencies start with an empty one.
+	kept := map[string]string{}
+	for _, d := range r.Caches {
+		kept[fmt.Sprintf("balto-cache-%s-%x", strings.TrimPrefix(image, "balto-code:"), sha256.Sum256([]byte(d)))[:60]] = d
+	}
 	return box.Start(ctx, box.Spec{Owner: owner, Image: image, Dir: dir, Writable: writable, Env: r.Env, Services: r.Services,
-		Volumes: r.Caches, Memory: "8g", CPUs: "4"})
+		Kept: kept, Memory: "8g", CPUs: "4"})
 }
 
 // IsBuild reports whether an error means that a Dockerfile does not build.

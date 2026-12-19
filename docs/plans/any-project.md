@@ -34,6 +34,7 @@ What setup hands in, and Balto stores for the project:
 | `inputs` | The files that the Dockerfile copies in, such as lock files. They are the whole build context, and the image is built again when any of them changes |
 | `services` | Containers to run beside it, such as a database, as `box.Service` has them now |
 | `env` | Variables for every command |
+| `caches` | Folders of the image that commands may write to, such as a compiler's cache. They are kept from one container to the next, for as long as the image stays the same, so that nothing is built twice |
 | `check` | A quick command: formatting, compiling, linting. May be empty |
 | `test_one` | Runs one test. `{file}`, `{dir}` and `{name}` are filled in, each quoted for the shell |
 | `test_all` | Runs every test |
@@ -60,7 +61,7 @@ A recipe has a version. When a landing finds that `inputs` changed, or `test_all
 
 `internal/gocode` becomes `internal/code`, and knows only the recipe. `projects.kind` is `code` for every repository; a migration renames `go`. A test is still a file and a name, and a solution is still a patch.
 
-- **Run** fills in `test_one` for each test and each repeat. Sets of tests by different authors each get a folder of their own, as now, and run side by side.
+- **Run** fills in `test_one` for each test and each repeat. Sets of tests by different authors each get a folder of their own, as now, and run side by side. Within a set, four tests run at a time (starting value). If one of them takes too long, the set is run again, one test after the other.
 - **Check** is the recipe's `check`. It replaces gofmt, build and vet everywhere, also in the agents' bench.
 - **Inspect** is `check` and `test_all`. If it fails, `test_all` is run on the commit without the work, once for each commit. If that fails too, the fault is the project's.
 - Nothing reads the output of a test tool. `.balto.json` is gone, also from Balto's own repository.

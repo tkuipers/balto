@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -25,9 +26,10 @@ type Spec struct {
 	Writable bool
 	Env      map[string]string
 	Services []Service
-	Volumes  []string // folders of the image that can be written to, and are thrown away afterwards
-	Memory   string   // default 4g
-	CPUs     string   // default 4
+	Volumes  []string          // folders of the image that can be written to, and are thrown away afterwards
+	Kept     map[string]string // folders that can be written to and are kept, by the name of the volume that holds each
+	Memory   string            // default 4g
+	CPUs     string            // default 4
 }
 
 // Service runs beside a container, which can reach it by its name.
@@ -40,6 +42,7 @@ type Service struct {
 }
 
 type Container struct {
+	mu       sync.Mutex // commands may run side by side, and one that takes too long closes the container
 	id       string
 	network  string
 	services []string
@@ -76,6 +79,9 @@ func harden(s Spec) []string {
 	}
 	for _, v := range s.Volumes {
 		args = append(args, "--mount", "type=volume,target="+v)
+	}
+	for name, v := range s.Kept {
+		args = append(args, "--mount", "type=volume,source="+name+",target="+v)
 	}
 	return args
 }
@@ -156,7 +162,10 @@ func (c *Container) Exec(ctx context.Context, limit time.Duration, maxOutput int
 func (c *Container) Stream(ctx context.Context, limit time.Duration, out, errs io.Writer, args ...string) (r Result, err error) {
 	run, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	cmd := exec.CommandContext(run, "docker", append([]string{"exec", c.id}, args...)...)
+	c.mu.Lock()
+	id := c.id
+	c.mu.Unlock()
+	cmd := exec.CommandContext(run, "docker", append([]string{"exec", id}, args...)...)
 	cmd.WaitDelay = 5 * time.Second
 	cmd.Stdout, cmd.Stderr = out, errs
 	err = cmd.Run()
@@ -171,7 +180,7 @@ func (c *Container) Stream(ctx context.Context, limit time.Duration, out, errs i
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		if r.Exit = exit.ExitCode(); r.Exit >= 125 && r.Exit <= 127 {
-			if _, err := docker(ctx, "inspect", "--format", "{{.State.Running}}", c.id); err != nil {
+			if _, err := docker(ctx, "inspect", "--format", "{{.State.Running}}", id); err != nil {
 				return r, err // Docker failed, not the command
 			}
 		}
@@ -184,6 +193,8 @@ func (c *Container) Stream(ctx context.Context, limit time.Duration, out, errs i
 func (c *Container) Close() {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	for _, id := range append(c.services, c.id) {
 		if id != "" {
 			docker(ctx, "rm", "--force", "--volumes", id)
