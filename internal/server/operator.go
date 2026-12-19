@@ -66,8 +66,9 @@ func (s *Server) AddProject(ctx context.Context, q ProjectRequest) (id int64, er
 			if err == nil {
 				err = refuse("bad_repo", "cannot use that repository: %v", bad)
 			}
-		} else {
-			err = repo.Welcome(ctx, q.Repo)
+		} else if err = repo.Welcome(ctx, q.Repo); err == nil {
+			// Nothing of it is trusted yet.
+			err = s.db.Tx(ctx, "look", func(tx pgx.Tx) error { return s.look(ctx, tx, id, s.cfg.Repos.Head(id)) })
 		}
 	}
 	if taken(err) {
@@ -366,8 +367,11 @@ func (s *Server) Piece(ctx context.Context, id int64) (d PieceDetail, err error)
 			d.SplitReason = sp.Reason
 		}
 		if d.State == m.Accepted && p.Kind == "setup" {
-			if err := tx.QueryRow(ctx, "select solution from results where id = $1", p.ResultID).Scan(&d.Solution); err != nil {
-				return err
+			// A piece that only checked the code kept the project's recipe, and has none of its own.
+			if p.ResultID != nil {
+				if err := tx.QueryRow(ctx, "select solution from results where id = $1", p.ResultID).Scan(&d.Solution); err != nil {
+					return err
+				}
 			}
 		} else if d.State == m.Accepted {
 			d.Description = &Description{}

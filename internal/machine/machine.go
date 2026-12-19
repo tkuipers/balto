@@ -27,6 +27,8 @@ const (
 	Describing  State = "describing"
 	Landing     State = "landing"
 	Waiting     State = "waiting"   // split: waits for its pieces to be accepted
+	Vetting     State = "vetting"   // setup: an agent checks that the project is safe to work on
+	Flagged     State = "flagged"   // setup: the check found concerns, which only the user can clear
 	Preparing   State = "preparing" // setup: an agent works out how the project is built and tested
 	Proving     State = "proving"   // setup: the server tries what it found
 	Accepted    State = "accepted"
@@ -34,7 +36,7 @@ const (
 	Withdrawn   State = "withdrawn"
 )
 
-var States = []State{Talking, CheckingSpec, Ready, Analysing, HandedOff, Designing, Building, Testing, Arbitration, Breaking, Auditing, Describing, Landing, Waiting, Preparing, Proving, Accepted, Stuck, Withdrawn}
+var States = []State{Talking, CheckingSpec, Ready, Analysing, HandedOff, Designing, Building, Testing, Arbitration, Breaking, Auditing, Describing, Landing, Waiting, Vetting, Flagged, Preparing, Proving, Accepted, Stuck, Withdrawn}
 
 type Role string
 
@@ -69,11 +71,12 @@ const (
 	Describe         Duty = "describe"
 	CheckDescription Duty = "check_description"
 	Setup            Duty = "setup"
+	Vet              Duty = "vet" // reads a project that nobody has checked, for anything that makes it unsafe to work on
 )
 
 // Duties lists the duties of a piece of work, and PlanDuties those of a conversation.
 var (
-	Duties     = []Duty{Setup, Design, PlanReview, Tests, CheckTests, WrongAnswers, Build, Ruling, Audit, Judge, Describe, CheckDescription}
+	Duties     = []Duty{Vet, Setup, Design, PlanReview, Tests, CheckTests, WrongAnswers, Build, Ruling, Audit, Judge, Describe, CheckDescription}
 	PlanDuties = []Duty{Plan, CheckSpec, Analyse, CheckChanges}
 )
 
@@ -139,18 +142,20 @@ type Have struct {
 }
 
 type Snapshot struct {
-	State   State
-	Left    State // where retry returns to; set only when Stuck
-	Failed  map[Role]int
-	Lost    int
-	Judged  []int // numbers of the requirements that code cannot test
-	Change  bool  // a conversation about a project that already has work in it
-	Late    bool  // the breaker breaks the finished solution, instead of writing wrong answers beforehand
-	Unread  int   // how often an auditor has sent the spec back since the user last did something
-	Blocked bool  // it waits for other pieces to be accepted before it starts
-	Setup   bool  // it works out how the project is built and tested, instead of building something
-	Live    []JobKey
-	Have    Have
+	State     State
+	Left      State // where retry returns to; set only when Stuck
+	Failed    map[Role]int
+	Lost      int
+	Judged    []int // numbers of the requirements that code cannot test
+	Change    bool  // a conversation about a project that already has work in it
+	Late      bool  // the breaker breaks the finished solution, instead of writing wrong answers beforehand
+	Unread    int   // how often an auditor has sent the spec back since the user last did something
+	Blocked   bool  // it waits for other pieces to be accepted before it starts
+	Setup     bool  // it works out how the project is built and tested, instead of building something
+	Unchecked bool  // setup: the project has code that nobody has checked yet
+	CheckOnly bool  // setup: the project has a proved recipe, and only its code needs checking
+	Live      []JobKey
+	Have      Have
 }
 
 type Kind string
@@ -211,6 +216,11 @@ const (
 	RecipeRefused   Kind = "recipe_refused"
 	ProjectBroken   Kind = "project_broken" // the project's own tests fail on its newest commit
 
+	Vetted         Kind = "vetted"          // the check found nothing that makes the project unsafe
+	ConcernsRaised Kind = "concerns_raised" // the check found something, and the user must decide
+	Trusted        Kind = "trusted"         // the user trusts the project, whatever the check found
+	Untrusted      Kind = "untrusted"       // the trunk has commits that did not come from Balto
+
 	PiecesAccepted Kind = "pieces_accepted" // every piece of a split is accepted
 	Unblocked      Kind = "unblocked"       // every piece that it comes after is accepted
 	NotWanted      Kind = "not_wanted"      // its parent is planned again, and no longer needs it
@@ -223,7 +233,7 @@ var Kinds = []Kind{Opened, Spoke, Answered, SaidReady, SpecEdited, SpecSent, Sig
 	AuditSubmitted, AuditVoid, AuditPassed, AuditFailed, JudgePassed,
 	JudgeFailed, DescSubmitted, DescApproved, DescRejected, MismatchReported, LandingPassed,
 	LandingFailed, LandingRefused, JobFailed, JobLost, RunCancelled, Retried, PiecesAccepted, Unblocked, NotWanted,
-	RecipeSubmitted, RecipeProved, RecipeRefused, ProjectBroken}
+	RecipeSubmitted, RecipeProved, RecipeRefused, ProjectBroken, Vetted, ConcernsRaised, Trusted, Untrusted}
 
 // Event is something that happened to a piece. Job is needed by JobFailed,
 // JobLost, the judge events and the audit results; other job events imply it.
@@ -259,6 +269,7 @@ var jobOf = map[Kind]Duty{
 	DescSubmitted: Describe, MismatchReported: Describe,
 	DescApproved: CheckDescription, DescRejected: CheckDescription,
 	RecipeSubmitted: Setup,
+	Vetted:          Vet, ConcernsRaised: Vet,
 }
 
 // auditEnds are the ways an audit ends. They come from the check of its tests, or
@@ -327,6 +338,8 @@ func Want(s Snapshot) []JobKey {
 	case Describing:
 		need(!h.Desc, Describe)
 		need(h.Desc, CheckDescription)
+	case Vetting:
+		need(true, Vet)
 	case Preparing:
 		need(!h.Result, Setup)
 	}
@@ -482,6 +495,9 @@ func Next(s Snapshot, e Event) (Decision, error) {
 		}
 		if a.State = Designing; s.Setup {
 			a.State = Preparing
+			if s.Unchecked {
+				a.State = Vetting
+			}
 		}
 	case PlanSubmitted:
 		h.Plan = true
@@ -579,6 +595,29 @@ func Next(s Snapshot, e Event) (Decision, error) {
 	case ProjectBroken:
 		h.Result = false
 		a.Left, a.State = Preparing, Stuck
+	case Vetted:
+		if a.State = Preparing; s.CheckOnly {
+			a.State = Accepted // the recipe stays as it is
+		}
+	case ConcernsRaised:
+		a.State = Flagged
+	case Trusted:
+		if s.State != Flagged {
+			return refuse()
+		}
+		if a.State = Preparing; s.CheckOnly {
+			a.State = Accepted
+		}
+	case Untrusted:
+		// Whatever was found out so far may rest on code that nobody has checked.
+		switch {
+		case s.State == Preparing || s.State == Proving:
+			h.Result, a.State = false, Vetting
+		case s.State == Stuck && s.Setup && (s.Left == Preparing || s.Left == Proving):
+			h.Result, a.Left = false, Vetting
+		default:
+			return refuse()
+		}
 	case JobFailed, JobLost:
 		d.Charge = e.Job.Duty.Role()
 	case RunCancelled, NotWanted:

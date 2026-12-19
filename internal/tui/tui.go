@@ -495,6 +495,22 @@ func (x *Model) answer(n server.Need) tea.Cmd {
 		return x.open(place{screen: pieceScreen, piece: n.Piece})
 	}
 	d := &dialog{title: n.Project, body: append(append(wrapped(n.What, 56, text), row{}), wrapped(n.Do, 56, muted)...)}
+	if n.Kind == "trust" {
+		d.body = append(append(wrapped(n.What, 56, text), row{}), wrapped("Nothing of the project is run, and no agent reads it, until you decide.", 56, muted)...)
+		d.hints = []run{{"t", accent}, {" trust it all the same  ", muted}, {"x", accent}, {" drop the work  ", muted}}
+		d.keys = map[string]func() tea.Cmd{
+			"t": func() tea.Cmd {
+				return x.act("it is trusted, and work goes on", nil, func(ctx context.Context) error {
+					return x.api.Call(ctx, "/op/project/trust", server.NameRequest{Name: n.Project}, &server.Empty{})
+				})
+			},
+			"x": func() tea.Cmd {
+				return x.act("the work is dropped", nil, func(ctx context.Context) error {
+					return x.api.Call(ctx, "/op/run/set", server.RunRequest{Run: n.Run, Action: "cancel"}, &server.Empty{})
+				})
+			},
+		}
+	}
 	if n.Kind == "limit" {
 		d.body = wrapped(n.What+". This keeps work that never ends from using up your plan.", 56, text)
 		d.hints = []run{{"y", accent}, {" allow 20 more  ", muted}}

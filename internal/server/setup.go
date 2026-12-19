@@ -17,12 +17,12 @@ import (
 const setupTitle = "Find out how the project is built and tested"
 
 // setupFor returns the setup piece that a project's work must wait for, or 0. It
-// makes one in the run if the project has no proved recipe, or if again is set, and
-// none is at work already.
+// makes one in the run if the project has no proved recipe, if its code is not
+// checked, or if again is set, and none is at work already.
 func (s *Server) setupFor(ctx context.Context, tx pgx.Tx, project, run int64, again bool, why string) (int64, error) {
 	var work string
-	var proved bool
-	if err := tx.QueryRow(ctx, "select kind, recipe_id is not null from projects where id = $1", project).Scan(&work, &proved); err != nil {
+	var proved, unchecked bool
+	if err := tx.QueryRow(ctx, "select w.kind, w.recipe_id is not null, not "+checked+" from projects w where w.id = $1", project).Scan(&work, &proved, &unchecked); err != nil {
 		return 0, err
 	}
 	if work == "toy" {
@@ -34,10 +34,11 @@ func (s *Server) setupFor(ctx context.Context, tx pgx.Tx, project, run int64, ag
 	if err == nil || !errors.Is(err, pgx.ErrNoRows) {
 		return id, err
 	}
-	if proved && !again {
+	if proved && !again && !unchecked {
 		return 0, nil
 	}
-	if err := tx.QueryRow(ctx, "insert into pieces (run_id, kind, created_at) values ($1, 'setup', $2) returning id", run, s.now()).Scan(&id); err != nil {
+	// With a proved recipe, a piece made only because the code is unchecked just checks it.
+	if err := tx.QueryRow(ctx, "insert into pieces (run_id, kind, created_at, check_only) values ($1, 'setup', $2, $3) returning id", run, s.now(), proved && !again).Scan(&id); err != nil {
 		return 0, err
 	}
 	if _, _, err := s.saveSpec(ctx, tx, id, Spec{Title: setupTitle}, "server", nil); err != nil {

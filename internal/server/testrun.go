@@ -103,10 +103,11 @@ func (s *Server) later(ctx context.Context, w *work, wait time.Duration) error {
 
 var errIdle = errors.New("no test run is waiting")
 
-// claimRun takes the oldest test run that may start. Nothing but a recipe's proof
-// is tested while a project's recipe is being worked out, and a project lands one
-// piece at a time, in the order they became ready. One server claims one run at a
-// time, so what another claim has just taken is always seen.
+// claimRun takes the oldest test run that may start. Nothing of a project is run
+// until its code is checked, and nothing but a recipe's proof while its recipe is
+// being worked out. A project lands one piece at a time, in the order they became
+// ready. One server claims one run at a time, so what another claim has just
+// taken is always seen.
 func (s *Server) claimRun(ctx context.Context) (*work, error) {
 	// Most of the time nothing waits, and finding that out needs no transaction.
 	var waiting bool
@@ -120,8 +121,9 @@ func (s *Server) claimRun(ctx context.Context) (*work, error) {
 		w = &work{}
 		now := s.now()
 		err := tx.QueryRow(ctx, `update test_runs set status = 'running', lease = lease + 1, lease_until = $2 where id = (
-				select t.id from test_runs t join pieces p on p.id = t.piece_id join runs r on r.id = p.run_id
-				where (r.status = 'active' or (r.status = 'planning' and p.kind = 'setup'))
+				select t.id from test_runs t join pieces p on p.id = t.piece_id join runs r on r.id = p.run_id join projects w on w.id = r.project_id
+				where (r.status = 'active' or (r.status = 'planning' and p.kind = 'setup')) and `+checked+`
+
 					and (t.status = 'queued' or (t.status = 'running' and t.lease_until <= $1))
 					and (t.purpose = 'proving' or not exists (select from pieces q join runs u on u.id = q.run_id
 						where u.project_id = r.project_id and q.kind = 'setup' and q.state not in ('accepted', 'withdrawn')))

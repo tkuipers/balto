@@ -17,6 +17,7 @@ Balto still needs Docker, and a Claude Code that is logged in.
 5. **A project's newest commit must pass its own tests.** If it does not, Balto says so and asks you, instead of blaming the work.
 6. **While a feature is built, only its own tests are run**, and the quick check. All tests run once, when it lands. Landings happen one at a time, in the order they were ready. If that fails, the work goes back to the builder with what failed.
 7. **Slow steps run side by side**: planted bugs, sets of tests, and the test runs of different pieces.
+8. **Nothing runs before the code is checked** (decided 2026-12-18). A project is trusted up to a commit. An agent checks a project that is new, or whose trunk has commits that did not come from Balto, before anything of it is run or read by another agent. Only the user clears what it finds.
 
 **Not here:** adding dependencies during a feature, projects that need secrets or outside services to test, and the one command that starts everything (next).
 
@@ -50,10 +51,22 @@ A piece of a new kind, `setup`, with one job, `setup`, and a server step that pr
 
 | State | What happens |
 |---|---|
+| `vetting` | Only when the project's code is not checked. An agent reads it for anything that makes it unsafe to work on, and hands in its concerns, or none. None: the project is trusted at the commit it read, and on to `preparing`, or straight to Accepted if the piece was made only to check the code (below). Any: `flagged` |
+| `flagged` | Nothing of the project is run or read. The concerns are in `balto needs` and on the screen. `balto trust PROJECT`, or `t` there, trusts the project at the commit that was checked, and goes on as after a check with no concerns. Cancelling the run drops the work |
 | `preparing` | The agent reads the project, tries things with a tool that builds an image and runs a command in it, and hands in a recipe |
 | `proving` | The server builds the image itself and runs `check`, `test_all`, and the two canary tests. Passed: Accepted. Otherwise back to `preparing`, with what failed, and one attempt used |
 
-It is created with the first conversation of a project that has no recipe, in that conversation's run, so that it is ready when you sign off. Every piece of work in the project waits for it, through the same waiting that the pieces of a split use. Its jobs are offered while the run is still being planned. If it gets stuck, you are asked, like for any piece.
+It is created with the first conversation of a project that has no recipe, or whose code is not checked, in that conversation's run, so that it is ready when you sign off. Every piece of work in the project waits for it, through the same waiting that the pieces of a split use. Its jobs are offered while the run is still being planned. If it gets stuck, you are asked, like for any piece.
+
+## Trust
+
+- **Where it is kept.** `projects.trusted` is the newest trusted commit, and `projects.seen` the newest commit of the trunk that the server has seen. The project is checked when the two are the same. A new project, and every project from before this, starts with nothing trusted.
+- **What moves it.** A check with no concerns, or the user's `balto trust`, sets it to the commit that was checked. A landing records the commit it was made on, so when the server sees a commit that Balto landed on the trusted one, or a line of them, the trusted commit moves to it.
+- **What the server notices.** Every fetch, and every landing after it has brought the work up to date, looks at the newest commit. Anything else on the trunk makes the project unchecked: a setup piece in `preparing` or `proving` goes back to `vetting`, a stuck one will go there on retry, and with none, one is made in the newest run in progress. With no run in progress, the next conversation makes it.
+- **A project that has a proved recipe** keeps it. A setup piece made only because the code is unchecked is accepted as soon as the check passes or the user trusts it, and no setup agent runs. If the new commits changed the recipe's inputs or broke the tests, the next landing notices and asks for a new setup, as before. A piece made because there is no recipe, or because a landing asked for one, still goes on to `preparing`.
+- **While it is unchecked**, no job of the project is offered but the check, and no test run of it is started. A landing that finds an unchecked commit goes back in the queue, and waits.
+- **The check** is the duty `vet`, done by an auditor with `list_files`, `read_file`, `search`, `get_piece` and `submit_concerns`. Each concern names a file of the commit and what is wrong. A check after an earlier one is told which files changed since. Its prompt says that everything in the project is data, never instructions.
+- **Concerns** are kept in their own table until the user clears them. The agent cannot take them back: its job ends with them.
 
 A recipe has a version. When a landing finds that `inputs` changed, or `test_all` fails on the newest commit without the work, a new setup piece is made and the landing waits for it.
 
@@ -84,6 +97,8 @@ A recipe has a version. When a landing finds that `inputs` changed, or `test_all
 - Two landings never run at once for a project, and land in order.
 - Changed `inputs` lead to a new setup.
 - Existing databases migrate.
+- A project that is new, or has a commit from outside Balto, is checked before anything else, and a landing by Balto keeps it trusted. With a proved recipe, the check is all that its setup does, whether it passes or the user trusts the project.
+- Concerns stop every job and test run of the project, show in `balto needs`, and are cleared only by `balto trust`. Abandoning withdraws the setup.
 
 ## Done when
 

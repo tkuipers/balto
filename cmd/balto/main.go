@@ -38,6 +38,7 @@ const usage = `Usage:
   balto project create NAME --repo PATH [--trunk main] [--budget DOLLARS]
                                             for a repository
   balto project budget NAME DOLLARS         the most it may spend, at API prices; 0 for no limit
+  balto trust PROJECT                       trust its code although its check found concerns
   balto plan PROJECT                        talk to the planner; leave and come back any time
   balto plan PROJECT --say TEXT             say one thing, and wait for the answer
   balto plan PROJECT --spec [--json]        the spec as it stands
@@ -153,6 +154,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return changes(ctx, args, out)
 	case "needs":
 		return needs(ctx, args, out)
+	case "trust":
+		if len(args) != 1 {
+			return errUsage
+		}
+		return op(ctx, "/op/project/trust", server.NameRequest{Name: args[0]}, &server.Empty{})
 	case "run":
 		return runCommand(ctx, args)
 	case "status":

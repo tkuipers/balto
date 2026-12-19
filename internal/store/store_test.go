@@ -22,7 +22,7 @@ func TestMigrateTwice(t *testing.T) {
 	}
 	var n int
 	db.Pool.QueryRow(ctx, "select count(*) from migrations").Scan(&n)
-	if n != 9 {
+	if n != 10 {
 		t.Fatalf("%d migrations", n)
 	}
 }
@@ -56,8 +56,10 @@ func TestOldDatabaseMigrates(t *testing.T) {
 	var kinds, can string
 	db.Pool.QueryRow(ctx, "select string_agg(kind, ' ' order by id) from projects").Scan(&kinds)
 	db.Pool.QueryRow(ctx, "select kind from worker_can").Scan(&can)
-	if kinds != "code toy" || can != "code" {
-		t.Fatalf("%q %q", kinds, can)
+	var unchecked int
+	db.Pool.QueryRow(ctx, "select count(*) from projects where trusted = ''").Scan(&unchecked)
+	if kinds != "code toy" || can != "code" || unchecked != 2 {
+		t.Fatalf("%q %q %d", kinds, can, unchecked)
 	}
 	if _, err := db.Pool.Exec(ctx, "update projects set kind = 'go'"); err == nil {
 		t.Fatal("a project can still be about Go alone")

@@ -72,8 +72,8 @@ func Open(ctx context.Context, dir, owner string, job server.Job, env worker.Env
 	if err = b.files.Unpack(r); err != nil {
 		return b, fmt.Errorf("fetching the code: %w", err)
 	}
-	if slices.Contains(m.PlanDuties, job.Duty) {
-		return
+	if slices.Contains(m.PlanDuties, job.Duty) || job.Duty == m.Vet {
+		return // it only reads the project
 	}
 	if _, err = b.git(ctx, nil, "init", "--quiet"); err != nil {
 		return

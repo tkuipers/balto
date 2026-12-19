@@ -41,6 +41,7 @@ var toolsFor = map[m.Duty][]string{
 	m.Describe:         {"get_piece", "submit_description", "report_mismatch"},
 	m.CheckDescription: {"get_piece", "get_solution", "submit_verdict"},
 	m.Setup:            {"get_piece", "submit_recipe"},
+	m.Vet:              {"get_piece", "submit_concerns"},
 }
 
 // later lists the tools of the design that do not exist yet.
@@ -95,8 +96,8 @@ func (s *Server) Tool(ctx context.Context, session, token, callID, tool string, 
 		if err != nil {
 			return err
 		}
-		// These two can hand work to the swarm, which changes other pieces of the project.
-		p, err := engine.Lock(ctx, tx, a.Piece, a.Key.Duty == m.CheckSpec || a.Key.Duty == m.CheckChanges)
+		// These can hand work to the swarm, or change what the project trusts, which changes other pieces of the project.
+		p, err := engine.Lock(ctx, tx, a.Piece, a.Key.Duty == m.CheckSpec || a.Key.Duty == m.CheckChanges || a.Key.Duty == m.Vet)
 		if err != nil {
 			return err
 		}
@@ -160,6 +161,8 @@ func (c *call) run(ctx context.Context, tool string, args json.RawMessage) (any,
 	switch tool {
 	case "submit_recipe":
 		return c.submitRecipe(ctx, args)
+	case "submit_concerns":
+		return c.submitConcerns(ctx, args)
 	case "get_project":
 		return c.s.features(ctx, c.tx, c.p.ProjectID)
 	case "update_spec":
@@ -279,6 +282,8 @@ type PieceView struct {
 	Failures    []string        `json:"earlier_failures,omitempty"`
 	Stub        string          `json:"empty_functions,omitempty"` // for code: the plan's patch
 	Recipe      json.RawMessage `json:"recipe,omitempty"`          // for code: how the project is built and tested
+	Checked     string          `json:"checked_up_to,omitempty"`   // for a check of the code: the commit that was checked last
+	Changed     []string        `json:"changed_since,omitempty"`   // and the files that changed since then
 
 	// For a piece that is split, or part of a split.
 	Finishing bool        `json:"finishing,omitempty"` // it is being finished on top of its pieces, which have landed
@@ -314,8 +319,11 @@ func (c *call) getPiece(ctx context.Context) (v PieceView, err error) {
 		return
 	}
 	v.Recipe = c.recipe
-	if c.a.Key.Duty == m.Setup {
+	switch c.a.Key.Duty {
+	case m.Setup:
 		return c.getSetup(ctx, v)
+	case m.Vet:
+		return c.getVet(ctx, v)
 	}
 	var plan Plan
 	if c.p.PlanID != nil {

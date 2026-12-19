@@ -592,8 +592,8 @@ func TestToolsPerDuty(t *testing.T) {
 		m.Describe: "get_piece submit_description report_mismatch", m.CheckDescription: "get_piece get_solution submit_verdict",
 	}
 	for _, d := range m.Duties {
-		if d == m.Setup {
-			continue // only code is set up; see setup_test.go
+		if d == m.Setup || d == m.Vet {
+			continue // only code is set up; see setup_test.go and trust_test.go
 		}
 		t.Run(string(d), func(t *testing.T) {
 			r := newRig(t)

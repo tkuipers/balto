@@ -210,7 +210,7 @@ func (s *script) Run(ctx context.Context, j server.Job, env worker.Env) (used se
 	}
 	defer b.Close()
 	c := &caller{s.t, ctx, b, s.lang}
-	if s.do == nil || !s.do(c, j) {
+	if s.do == nil || j.Duty == m.Vet || !s.do(c, j) { // the practice repositories are safe
 		c.properly(j)
 	}
 	return used, ctx.Err()
@@ -262,6 +262,11 @@ func (c *caller) properly(j server.Job) {
 	c.ok("get_piece", object{})
 	pass := object{"pass": true}
 	switch j.Duty {
+	case m.Vet:
+		if v := c.ok("list_files", object{}); !strings.Contains(v, "greet") {
+			c.t.Errorf("the check of the code does not see the project: %s", v)
+		}
+		c.ok("submit_concerns", object{"concerns": []object{}})
 	case m.Setup:
 		c.ok("submit_recipe", object{"recipe": c.lang.recipe})
 	case m.Design:

@@ -36,6 +36,7 @@ var finishing = map[m.Duty][]string{
 	m.Describe:         {"submit_description", "report_mismatch"},
 	m.CheckDescription: {"submit_verdict"},
 	m.Setup:            {"submit_recipe"},
+	m.Vet:              {"submit_concerns"},
 }
 
 // Finishes reports whether a successful call of this tool ends the job.
@@ -48,7 +49,7 @@ func Prompt(d m.Duty) (string, error) {
 		return "", fmt.Errorf("there are no instructions for %s", d)
 	}
 	name := "prompts/common.md"
-	if !slices.Contains(m.PlanDuties, d) {
+	if !slices.Contains(m.PlanDuties, d) && d != m.Vet {
 		name = "prompts/common_code.md"
 	}
 	common, err := prompts.ReadFile(name)
@@ -234,6 +235,12 @@ func init() {
 		})),
 		"failing?": text("only if the project's own check or tests fail on its newest commit, whatever the recipe: what is wrong; at most 150 words"),
 	})})
+	add("submit_concerns", mcp.Tool{Description: "Finish the check. An empty list says that nothing makes the project unsafe to work on, and work on it begins. Any concern stops all work on it until the user has read it.", Schema: shape(object{
+		"concerns": list(shape(object{
+			"file":    text("the file or folder it is about, as list_files shows it"),
+			"problem": text("what is wrong there, and why it is unsafe; at most 150 words"),
+		}), "one for each problem; empty if you found none"),
+	})})
 	add("submit_tests", mcp.Tool{Description: "Hand in tests from your folder. Hand in the examples first, then the hidden tests. Set done with the last ones. With them in place the project must pass its check, and each must fail on the empty functions.", Schema: shape(object{
 		"tests": list(shape(object{
 			"requirement": number("the requirement it tests"),
@@ -296,6 +303,7 @@ var toolsFor = map[m.Duty][]string{
 	m.Describe:         {"get_piece", "submit_description", "report_mismatch"},
 	m.CheckDescription: {"get_piece", "submit_verdict", "+run"},
 	m.Setup:            {"get_piece", "try_environment", "submit_recipe"},
+	m.Vet:              {"get_piece", "submit_concerns"},
 
 	m.Plan:         {"get_piece", "get_project", "update_spec", "send_message", "say_ready"},
 	m.CheckSpec:    {"get_piece", "submit_spec_check"},

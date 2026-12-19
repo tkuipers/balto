@@ -28,7 +28,7 @@ func at(st State) Snapshot {
 	case Stuck:
 		s.Left = Building
 		s.Have = Have{Plan: true, PlanOK: true}
-	case Preparing:
+	case Preparing, Vetting, Flagged:
 		s.Setup, s.Judged = true, nil
 	case Proving:
 		s.Setup, s.Judged = true, nil
@@ -158,6 +158,19 @@ func TestTransitions(t *testing.T) {
 		{"the project is broken", at(Proving), Event{Kind: ProjectBroken}, Stuck, nil, 0, ""},
 		{"recipe refused by the final check", at(Proving), Event{Kind: LandingRefused}, Stuck, nil, 0, ""},
 		{"setup retried", Snapshot{State: Stuck, Left: Preparing, Setup: true}, Event{Kind: Retried}, Preparing, []JobKey{key(Setup)}, 0, ""},
+
+		{"setup of unchecked code created", Snapshot{Setup: true, Unchecked: true}, Event{Kind: Created}, Vetting, []JobKey{key(Vet)}, 0, ""},
+		{"nothing unsafe found", at(Vetting), Event{Kind: Vetted}, Preparing, []JobKey{key(Setup)}, 0, ""},
+		{"concerns found", at(Vetting), Event{Kind: ConcernsRaised}, Flagged, nil, 0, ""},
+		{"no answer from the check", at(Vetting), Event{Kind: JobFailed, Job: key(Vet)}, Vetting, []JobKey{key(Vet)}, 0, Auditor},
+		{"the user trusts it", at(Flagged), Event{Kind: Trusted}, Preparing, []JobKey{key(Setup)}, 0, ""},
+		{"the user abandons it", at(Flagged), Event{Kind: RunCancelled}, Withdrawn, nil, 0, ""},
+		{"outside commits while preparing", at(Preparing), Event{Kind: Untrusted}, Vetting, []JobKey{key(Vet)}, 1, ""},
+		{"outside commits while proving", at(Proving), Event{Kind: Untrusted}, Vetting, []JobKey{key(Vet)}, 0, ""},
+		{"outside commits while stuck", Snapshot{State: Stuck, Left: Preparing, Setup: true}, Event{Kind: Untrusted}, Stuck, nil, 0, ""},
+		{"checked, with the recipe kept", but(at(Vetting), func(s *Snapshot) { s.CheckOnly = true }), Event{Kind: Vetted}, Accepted, nil, 0, ""},
+		{"trusted, with the recipe kept", but(at(Flagged), func(s *Snapshot) { s.CheckOnly = true }), Event{Kind: Trusted}, Accepted, nil, 0, ""},
+		{"stuck setup retried after outside commits", Snapshot{State: Stuck, Left: Vetting, Setup: true}, Event{Kind: Retried}, Vetting, []JobKey{key(Vet)}, 0, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -234,8 +247,11 @@ func TestEveryPair(t *testing.T) {
 		{"accepted", at(Accepted), key(Build), nil},
 		{"stuck", at(Stuck), key(Build), []Kind{Retried, RunCancelled, SpecChanged}},
 		{"withdrawn", at(Withdrawn), key(Build), nil},
-		{"preparing", at(Preparing), key(Setup), []Kind{RecipeSubmitted, JobFailed, JobLost, RunCancelled, SpecChanged}},
-		{"proving", at(Proving), key(Setup), []Kind{RecipeProved, RecipeRefused, ProjectBroken, LandingRefused, RunCancelled, SpecChanged}},
+		{"preparing", at(Preparing), key(Setup), []Kind{RecipeSubmitted, JobFailed, JobLost, RunCancelled, SpecChanged, Untrusted}},
+		{"proving", at(Proving), key(Setup), []Kind{RecipeProved, RecipeRefused, ProjectBroken, LandingRefused, RunCancelled, SpecChanged, Untrusted}},
+		{"vetting", at(Vetting), key(Vet), []Kind{Vetted, ConcernsRaised, JobFailed, JobLost, RunCancelled, SpecChanged}},
+		{"flagged", at(Flagged), key(Vet), []Kind{Trusted, RunCancelled, SpecChanged}},
+		{"setup stuck", Snapshot{State: Stuck, Left: Proving, Setup: true}, key(Setup), []Kind{Retried, RunCancelled, SpecChanged, Untrusted}},
 	}
 	for _, p := range positions {
 		for _, k := range Kinds {
@@ -310,9 +326,10 @@ func TestAlwaysEnds(t *testing.T) {
 	}
 	for seed := range seeds {
 		r := rand.New(rand.NewPCG(seed, 1))
-		s := Snapshot{Judged: []int{2}, Late: seed%2 == 1, Setup: seed%5 == 0}
+		s := Snapshot{Judged: []int{2}, Late: seed%2 == 1, Setup: seed%5 == 0, Unchecked: seed%10 == 0, CheckOnly: seed%20 == 0}
 		for step := 0; ; step++ {
-			ev := slices.DeleteFunc(possible(s), func(e Event) bool { return e.Kind == Conflict && r.IntN(4) > 0 }) // the trunk does not move for ever
+			// The trunk does not move for ever, and nobody commits for ever.
+			ev := slices.DeleteFunc(possible(s), func(e Event) bool { return (e.Kind == Conflict || e.Kind == Untrusted) && r.IntN(4) > 0 })
 			if len(ev) == 0 {
 				if s.State != Accepted && s.State != Stuck {
 					t.Fatalf("seed %d: nothing can happen in %s", seed, s.State)

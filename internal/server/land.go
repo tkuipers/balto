@@ -32,6 +32,14 @@ func (s *Server) land(ctx context.Context, w *work, l kind.Lander) error {
 	if err != nil {
 		return retry(err)
 	}
+	if on.Base != "" {
+		// Commits that nobody has checked are not run, and work is not landed on them.
+		if ok, err := s.trustedAt(ctx, w.ground.Project, on.Base); err != nil {
+			return retry(err)
+		} else if !ok {
+			return retry(s.waitForCheck(ctx, w))
+		}
+	}
 	if conflict != "" {
 		return s.conflict(ctx, w, on, conflict)
 	}
@@ -107,7 +115,12 @@ func (s *Server) land(ctx context.Context, w *work, l kind.Lander) error {
 	if how != kind.Pushed {
 		return s.notLanded(ctx, w, how, detail)
 	}
-	return s.finishRun(ctx, w, findings{results: f.results})
+	// What Balto landed on a trusted commit is trusted too.
+	var seen error
+	if s.cfg.Repos != nil {
+		seen = s.db.Tx(ctx, "look", func(tx pgx.Tx) error { return s.look(ctx, tx, w.ground.Project, s.cfg.Repos.Head(w.ground.Project)) })
+	}
+	return errors.Join(s.finishRun(ctx, w, findings{results: f.results}), seen)
 }
 
 // waitForSetup makes the project work out its recipe again, unless that is already
@@ -117,6 +130,19 @@ func (s *Server) waitForSetup(ctx context.Context, w *work, why string) error {
 		if _, err := s.setupFor(ctx, tx, p.ProjectID, p.RunID, true, why); err != nil {
 			return err
 		}
+		_, err := tx.Exec(ctx, "update test_runs set status = 'queued' where id = $1", w.ID)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	return errWaits
+}
+
+// waitForCheck puts a landing back in the queue, where it waits until the
+// project's code has been checked.
+func (s *Server) waitForCheck(ctx context.Context, w *work) error {
+	err := s.mine(ctx, w, "wait for the check", func(tx pgx.Tx, p *engine.Piece) error {
 		_, err := tx.Exec(ctx, "update test_runs set status = 'queued' where id = $1", w.ID)
 		return err
 	})
@@ -209,7 +235,7 @@ func (s *Server) record(ctx context.Context, w *work, f findings, commit string)
 			return err
 		}
 		ready = true
-		_, err = tx.Exec(ctx, "insert into landings (piece_id, result_id, commit, at) values ($1, $2, $3, $4)", p.ID, w.Result, commit, s.now())
+		_, err = tx.Exec(ctx, "insert into landings (piece_id, result_id, commit, at, base) values ($1, $2, $3, $4, $5)", p.ID, w.Result, commit, s.now(), w.ground.Base)
 		return err
 	})
 	return

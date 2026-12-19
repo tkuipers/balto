@@ -359,6 +359,7 @@ submit_changes {"items":[{"action":"change","requirement":1,"paths":["nowhere.go
 submit_changes {"items":[{"action":"change","requirement":1,"paths":["main.go"],"why":"it prints something else"},{"action":"keep","requirement":2,"paths":["main.go"]},{"action":"add","requirement":3},{"action":"add","requirement":3,"paths":["exit.go"]}]}
 submit_spec_check {"findings":[]}
 submit_change_check {"pass":true}
+submit_concerns {"concerns":[]}
 say_ready {"text":"I read main.go. Ready?"}
 wait
 print ` + okResult

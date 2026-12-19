@@ -39,6 +39,8 @@ type standIn struct {
 	landing atomic.Int32                                           // landings going on now
 	most    atomic.Int32                                           // the most that ever went on at once
 	pushed  []string                                               // the pieces that landed, in order
+	dir     string                                                 // the user's repository
+	real    atomic.Bool                                            // landings are real commits on its trunk
 }
 
 func (k *standIn) Late() bool { return true }
@@ -91,6 +93,9 @@ func (k *standIn) Rebase(ctx context.Context, g kind.Ground, solution json.RawMe
 }
 
 func (k *standIn) Commit(_ context.Context, g kind.Ground, _ json.RawMessage, _ []json.RawMessage, message string) (string, error) {
+	if k.real.Load() {
+		return git(k.dir, "commit-tree", g.Base+"^{tree}", "-p", g.Base, "-m", message)
+	}
 	return strings.Fields(message[strings.Index(message, "Piece "):])[1], nil
 }
 
@@ -98,6 +103,11 @@ func (k *standIn) Push(_ context.Context, _ int64, commit string) (string, strin
 	defer k.landing.Add(-1)
 	if k.hold.Load() {
 		return kind.Blocked, "held by the test", nil
+	}
+	if k.real.Load() {
+		if _, err := git(k.dir, "update-ref", "refs/heads/main", commit); err != nil {
+			return "", "", err
+		}
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -111,16 +121,24 @@ func (k *standIn) Landed(_ context.Context, _ int64, commit string) (bool, error
 	return slices.Contains(k.pushed, commit), nil
 }
 
-func gitIn(t *testing.T, dir string, args ...string) string {
-	t.Helper()
+func git(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_AUTHOR_NAME=User", "GIT_AUTHOR_EMAIL=u@u", "GIT_COMMITTER_NAME=User", "GIT_COMMITTER_EMAIL=u@u")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("git %v: %s", args, out)
+		return "", fmt.Errorf("git %v: %s", args, out)
 	}
-	return strings.TrimSpace(string(out))
+	return strings.TrimSpace(string(out)), nil
+}
+
+func gitIn(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	out, err := git(dir, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 // codeRig is a rig with one project of code, worked on by the stand-in.
@@ -135,7 +153,7 @@ func newCodeRig(t *testing.T) *codeRig {
 	together(t)
 	db, _ := pgtest.DB(t)
 	c := &codeRig{rig: &rig{T: t, db: db, clock: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)}, dir: t.TempDir()}
-	c.k = &standIn{repos: &repo.Store{Dir: filepath.Join(t.TempDir(), "repos")}, inputs: map[string]string{}}
+	c.k = &standIn{repos: &repo.Store{Dir: filepath.Join(t.TempDir(), "repos")}, inputs: map[string]string{}, dir: c.dir}
 	c.Server = server.New(db, server.Config{Now: func() time.Time { return c.clock }, Repos: c.k.repos, Kinds: map[string]kind.Kind{"code": c.k}})
 	gitIn(t, c.dir, "init", "-q", "-b", "main")
 	os.WriteFile(filepath.Join(c.dir, "README"), []byte("hello\n"), 0o644)
@@ -152,10 +170,16 @@ func newCodeRig(t *testing.T) *codeRig {
 
 // commit adds a commit to the user's repository, and lets the server see it.
 func (c *codeRig) commit(name string) string {
+	head := c.commitUnseen(name)
+	c.ok(c.Fetch(ctx))
+	return head
+}
+
+// commitUnseen adds a commit that the server has not fetched yet.
+func (c *codeRig) commitUnseen(name string) string {
 	os.WriteFile(filepath.Join(c.dir, name), []byte(name), 0o644)
 	gitIn(c.T, c.dir, "add", "-A")
 	gitIn(c.T, c.dir, "commit", "-qm", name)
-	c.ok(c.Fetch(ctx))
 	return gitIn(c.T, c.dir, "rev-parse", "HEAD")
 }
 
@@ -209,10 +233,11 @@ func TestWorkWaitsForSetup(t *testing.T) {
 	c := newCodeRig(t)
 	c.open(server.OpenRequest{Project: "p", Spec: &spec})
 	setups := c.setups()
-	if len(setups) != 1 || setups[0].State != m.Preparing || setups[0].Status != "planning" {
+	if len(setups) != 1 || setups[0].State != m.Vetting || setups[0].Status != "planning" {
 		t.Fatalf("%+v", setups)
 	}
 	setup := setups[0].Piece
+	c.jobs() // the code is checked first
 	jobs, err := c.Claim(ctx, c.work, 20)
 	c.ok(err)
 	if !slices.ContainsFunc(jobs, func(j server.Job) bool { return j.Duty == m.Setup }) {
@@ -265,6 +290,7 @@ func TestSetupFinalCheck(t *testing.T) {
 	c := newCodeRig(t)
 	c.start(spec)
 	setup := c.setups()[0].Piece
+	c.jobs() // the code is checked
 	c.jobs() // the recipe is handed in, and is not proved yet
 	c.ok(c.db.Tx(ctx, "proved?", func(tx pgx.Tx) error {
 		p, err := engine.Lock(ctx, tx, setup, true)
@@ -309,6 +335,7 @@ func TestBrokenProjectChargesNobody(t *testing.T) {
 	_, goal := c.start(spec)
 	setup := c.setups()[0].Piece
 	recipe := map[string]any{"recipe": map[string]any{"test_all": "x"}}
+	c.jobs() // the code is checked
 
 	// Without saying so, the agent is charged: perhaps it is the recipe that is wrong.
 	j := c.claim(c.work)[m.Setup]

@@ -236,7 +236,8 @@ type candidate struct {
 	Project                 int64
 	Kind                    string
 	Base                    string
-	Room                    *int // how many more agents the project's budget allows
+	Room                    *int   // how many more agents the project's budget allows
+	Trusted, Seen           string // the project's newest trusted commit, and the newest one seen
 }
 
 // Claim gives a worker up to free jobs. It never waits for a lock, so it cannot
@@ -259,7 +260,7 @@ func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, er
 				coalesce((select array_agg(distinct a.family) from attempts a where a.piece_id = p.id
 					and (a.outcome is null or a.outcome in ('done', 'failed', 'cancelled'))), '{}'),
 				coalesce(maker.model, ''), coalesce(maker.family, ''),
-				coalesce((select model from attempts where piece_id = p.id and duty = 'build' and outcome = 'done' order by id desc limit 1), ''), w.id, w.kind, p.base, project_room(w.id)
+				coalesce((select model from attempts where piece_id = p.id and duty = 'build' and outcome = 'done' order by id desc limit 1), ''), w.id, w.kind, p.base, project_room(w.id), w.trusted, w.seen
 			from jobs j
 			join pieces p on p.id = j.piece_id
 			join runs r on r.id = p.run_id
@@ -276,6 +277,7 @@ func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, er
 				when 'judge' then (select attempt_id from results where id = p.result_id)
 				when 'check_description' then (select attempt_id from descriptions where id = p.description_id) end
 			where j.status = 'ready' and j.ready_at <= $1 and coalesce(project_room(w.id), 1) > 0
+				and (j.duty = 'vet' or `+checked+`) -- nothing else is offered until the code is checked
 				and exists (select from worker_can c where c.worker_id = $2 and c.kind = w.kind and c.duty in ('', j.duty))
 			order by p.kind = 'plan' desc, -- the user is waiting
 				j.duty in ('plan_review', 'check_tests', 'ruling', 'audit', 'judge', 'check_description') desc, j.ready_at, j.id
@@ -373,12 +375,18 @@ func (s *Server) assign(ctx context.Context, tx pgx.Tx, c candidate, worker int6
 	token, h := newToken()
 	job := &Job{Token: token, Piece: c.Piece, Duty: c.Duty, Model: model.Name, LimitSeconds: int(s.cfg.JobLimit.Seconds()), Kind: c.Kind}
 	if s.cfg.Repos != nil && c.Kind != "toy" {
-		// A plan starts from the newest commit, and the rest of the work from the plan's.
-		if job.Base = c.Base; job.Base == "" || c.Duty == m.Design || c.Duty == m.Setup || slices.Contains(m.PlanDuties, c.Duty) {
-			job.Base = s.cfg.Repos.Head(c.Project)
+		// A check of the code reads the newest commit. A plan starts from the newest
+		// trusted one, and the rest of the work from the plan's.
+		switch job.Base = c.Base; {
+		case s.cfg.Repos.Head(c.Project) == "":
+			return nil, nil // not fetched yet since the server started
+		case c.Duty == m.Vet:
+			job.Base = c.Seen
+		case job.Base == "" || c.Duty == m.Design || c.Duty == m.Setup || slices.Contains(m.PlanDuties, c.Duty):
+			job.Base = c.Trusted
 		}
 		if job.Base == "" {
-			return nil, nil // not fetched yet since the server started
+			return nil, nil
 		}
 	}
 	if c.Duty == m.Judge {
@@ -629,8 +637,8 @@ func (s *Server) Files(ctx context.Context, session, token string, w io.Writer) 
 	return s.cfg.Repos.Files(ctx, project, base, w)
 }
 
-// Fetch brings every clone up to date. A repository that cannot be reached is
-// reported, and the rest go on.
+// Fetch brings every clone up to date, and notices commits that nobody has
+// checked. A repository that cannot be reached is reported, and the rest go on.
 func (s *Server) Fetch(ctx context.Context) error {
 	if s.cfg.Repos == nil {
 		return nil
@@ -652,7 +660,11 @@ func (s *Server) Fetch(ctx context.Context) error {
 	}
 	var errs []error
 	for _, p := range all {
-		if _, err := s.cfg.Repos.Refresh(ctx, p.ID, p.Repo, p.Trunk); err != nil {
+		head, err := s.cfg.Repos.Refresh(ctx, p.ID, p.Repo, p.Trunk)
+		if err == nil {
+			err = s.db.Tx(ctx, "look", func(tx pgx.Tx) error { return s.look(ctx, tx, p.ID, head) })
+		}
+		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", p.Repo, err))
 		}
 	}

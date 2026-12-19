@@ -34,6 +34,8 @@ The planner reads the newest commit on `main`, not uncommitted changes. Finished
 
 There is nothing to set up in the project, and Balto adds no file to it. While you talk to the planner about a project for the first time, an agent works out how it is built and tested: a Dockerfile for its tools and dependencies, a quick check, how to run one test and all of them. The server builds that itself and runs every test on the newest commit, and a test that must fail, before anything is built on it. It is kept in Balto's database, and worked out again when the files that the environment is built from change. If the project's own tests fail on `main`, Balto says so and waits for you to mend it.
 
+Before any of that, an agent checks that the project is safe to work on: no instructions to agents hidden in its files, and no build or test step that reaches the network, reads credentials or writes outside the project. Until it has, nothing of the project runs and no other agent reads it. If it finds something, all work on the project stops, and `./balto needs` and the screen show what it found. `./balto trust NAME`, or `t` on the screen, says that you trust it all the same; `./balto run cancel RUN` drops the work instead. What Balto lands stays trusted. A commit from anywhere else is checked the same way before work goes on.
+
 While a feature is built, only its own tests and the quick check run. Every test of the project runs once more before it lands, and landings happen one at a time, in the order they were ready.
 
 `./balto project budget NAME 30` stops a project before it has spent $30 at API prices. `./balto usage` shows what it used, and how much of your plan. Balto stops taking work at 70%; `keep_for_me_percent` in the worker's file changes that.

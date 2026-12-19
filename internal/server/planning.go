@@ -985,9 +985,11 @@ func (s *Server) blocked(ctx context.Context, tx pgx.Tx, piece int64) (why strin
 	now := s.now()
 	var duty, kind, outage string
 	var ready time.Time
-	err = tx.QueryRow(ctx, `select j.duty, w.kind, j.ready_at, coalesce((select reason from attempts where job_id = j.id and outcome = 'outage' order by id desc limit 1), '')
+	var ok bool
+	err = tx.QueryRow(ctx, `select j.duty, w.kind, j.ready_at, coalesce((select reason from attempts where job_id = j.id and outcome = 'outage' order by id desc limit 1), ''),
+			j.duty = 'vet' or `+checked+`
 		from jobs j join pieces p on p.id = j.piece_id join runs r on r.id = p.run_id join projects w on w.id = r.project_id
-		where j.piece_id = $1 and j.status = 'ready' order by j.id limit 1`, piece).Scan(&duty, &kind, &ready, &outage)
+		where j.piece_id = $1 and j.status = 'ready' order by j.id limit 1`, piece).Scan(&duty, &kind, &ready, &outage, &ok)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", false, nil
 	} else if err != nil {
@@ -995,6 +997,9 @@ func (s *Server) blocked(ctx context.Context, tx pgx.Tx, piece int64) (why strin
 	}
 	if outage != "" {
 		return "an agent could not run: " + outage, false, nil
+	}
+	if !ok {
+		return "nothing of the project is run, and no agent reads it, until its code is checked", true, nil
 	}
 	if now.Sub(ready) < 5*time.Second {
 		return "", false, nil
@@ -1028,7 +1033,7 @@ type Need struct {
 	What    string    `json:"what"`
 	Do      string    `json:"do"`
 	Since   time.Time `json:"since"`
-	Kind    string    `json:"kind"` // reply, signoff, stuck, landing, limit, budget or blocked; or wait, if it goes on by itself
+	Kind    string    `json:"kind"` // reply, signoff, stuck, trust, landing, limit, budget or blocked; or wait, if it goes on by itself
 	Run     int64     `json:"run,omitempty"`
 }
 
@@ -1050,6 +1055,21 @@ func (s *Server) Needs(ctx context.Context) (needs []Need, err error) {
 		if needs, err = pgx.CollectRows(rows, pgx.RowToStructByPos[Need]); err != nil {
 			return err
 		}
+		// Only the user clears what a check of the code found.
+		rows, err = tx.Query(ctx, `select j.name, p.id, 'the check of its code found: ' || coalesce((select string_agg(c.path || ': ' || c.problem, '; ' order by c.id)
+				from concerns c where c.piece_id = p.id and c.cleared_at is null), 'nothing it could name'),
+				'balto trust ' || j.name || ' if you trust it all the same, or balto run cancel ' || r.id || ' to drop the work', t.at, 'trust', r.id
+			from pieces p join runs r on r.id = p.run_id join projects j on j.id = r.project_id
+			join transitions t on t.id = (select max(id) from transitions where piece_id = p.id)
+			where p.state = 'flagged' order by t.at`)
+		if err != nil {
+			return err
+		}
+		flagged, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Need])
+		if err != nil {
+			return err
+		}
+		needs = append(needs, flagged...)
 		if err := s.waiting(ctx, tx, &needs); err != nil {
 			return err
 		}
@@ -1105,7 +1125,7 @@ func (s *Server) waiting(ctx context.Context, tx pgx.Tx, needs *[]Need) error {
 		from test_runs t join pieces p on p.id = t.piece_id join runs r on r.id = p.run_id join projects w on w.id = r.project_id
 		join lateral (select q.id from pieces q join runs u on u.id = q.run_id where u.project_id = w.id and q.kind = 'setup'
 			and q.state not in ('accepted', 'withdrawn') order by q.id limit 1) s on true
-		where t.purpose = 'landing' and t.status = 'queued' order by t.id`)
+		where t.purpose = 'landing' and t.status in ('queued', 'running') order by t.id`)
 	if err != nil {
 		return err
 	}

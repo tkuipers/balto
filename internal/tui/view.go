@@ -432,6 +432,8 @@ func needText(n server.Need) string {
 		return "a spec to sign off"
 	case "stuck":
 		return fmt.Sprintf("piece %d is stuck", n.Piece)
+	case "trust":
+		return "its check found concerns"
 	case "landing":
 		return "finished work cannot land"
 	case "budget":
@@ -810,6 +812,8 @@ func (x *Model) drawPiece(c *canvas) {
 		}
 	case m.Stuck:
 		state = run{"stuck", warn}
+	case m.Flagged:
+		state = run{"concerns found", warn}
 	}
 	title := []run{{p.Project, text}, {" › ", faint}}
 	if p.Parent != nil {
@@ -1017,6 +1021,8 @@ var events = map[m.Kind]string{
 	m.PiecesAccepted: "all of its pieces landed, so it is planned again", m.Unblocked: "what it waits for has landed", m.NotWanted: "its parent no longer needs it",
 	m.RecipeSubmitted: "a way to build and test the project was handed in", m.RecipeProved: "the server built the project and ran every test that way",
 	m.RecipeRefused: "the server tried that way, and it does not work", m.ProjectBroken: "the project fails its own tests, and needs you",
+	m.Vetted: "its code was checked, and nothing unsafe was found", m.ConcernsRaised: "the check of its code found concerns, and needs you",
+	m.Trusted: "you trusted its code", m.Untrusted: "new commits came from outside, and are checked first",
 }
 
 func (x *Model) drawRead(c *canvas) {

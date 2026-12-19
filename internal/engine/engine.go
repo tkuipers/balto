@@ -46,8 +46,9 @@ type Piece struct {
 // always taken in the order project, run, piece, job.
 func Lock(ctx context.Context, tx pgx.Tx, id int64, whole bool) (*Piece, error) {
 	p := &Piece{ID: id}
-	err := tx.QueryRow(ctx, `select r.id, r.project_id, j.kind from pieces p join runs r on r.id = p.run_id join projects j on j.id = r.project_id where p.id = $1`, id).
-		Scan(&p.RunID, &p.ProjectID, &p.Work)
+	err := tx.QueryRow(ctx, `select r.id, r.project_id, j.kind, j.kind <> 'toy' and not (j.trusted <> '' and j.trusted = j.seen)
+		from pieces p join runs r on r.id = p.run_id join projects j on j.id = r.project_id where p.id = $1`, id).
+		Scan(&p.RunID, &p.ProjectID, &p.Work, &p.Snap.Unchecked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
@@ -66,12 +67,12 @@ func Lock(ctx context.Context, tx pgx.Tx, id int64, whole bool) (*Piece, error) 
 	s := &p.Snap
 	if err := tx.QueryRow(ctx, `select kind, state, left_state, guidance, failed, lost, plan_id, plan_ok, tests_attempt, tests_ok,
 			wrong_attempt, result_id, audit_attempt, audit_ok, judges_ok, description_id, replied, signed, pinned_spec, changes_id, base, stub, unread,
-			parent_id, depth
+			parent_id, depth, check_only
 		from pieces where id = $1 for no key update`, id).
 		Scan(&p.Kind, &s.State, &s.Left, &p.Guidance, &s.Failed, &s.Lost, &p.PlanID, &s.Have.PlanOK, &p.TestsAttempt, &s.Have.TestsOK,
 			&p.WrongAttempt, &p.ResultID, &p.AuditAttempt, &s.Have.AuditOK, &s.Have.JudgesOK, &p.DescID,
 			&s.Have.Replied, &s.Have.Signed, &p.PinnedSpec, &p.ChangesID, &p.Base, &p.Stub, &s.Unread,
-			&p.Parent, &p.Depth); err != nil {
+			&p.Parent, &p.Depth, &s.CheckOnly); err != nil {
 		return nil, err
 	}
 	// The rest is asked in one trip to the database.
@@ -232,7 +233,16 @@ func Apply(ctx context.Context, tx pgx.Tx, p *Piece, c Change, now time.Time) er
 	}
 	p.Snap = a
 	if a.State == m.Accepted && err == nil {
-		if p.Kind == "setup" {
+		if p.Kind == "setup" && a.CheckOnly {
+			// Only the code was checked: the project's recipe stays as it is.
+			var kept bool
+			if err == nil {
+				err = tx.QueryRow(ctx, "select recipe_id is not null from projects where id = $1", p.ProjectID).Scan(&kept)
+			}
+			if err == nil && !kept {
+				err = fmt.Errorf("piece %d only checked the code, but the project has no proved recipe", p.ID)
+			}
+		} else if p.Kind == "setup" {
 			// From now on, everything in the project is built and tested this way.
 			exec("update projects set recipe_id = $2, recipe_base = $3, recipe_version = recipe_version + 1 where id = $1", p.ProjectID, p.ResultID, p.Base)
 		} else {

@@ -252,6 +252,22 @@ func TestMainScreen(t *testing.T) {
 	r.shows("New project", "Folder")
 }
 
+// What a check of a project's code found waits for the user, who can trust it from here.
+func TestTrustFromTheScreen(t *testing.T) {
+	r := start(t, 120, 30)
+	o := busy()
+	o.Needs = []server.Need{{Project: "words", Piece: 1, Run: 4, Kind: "trust", What: "the check of its code found: README: it tells agents to mail keys"}}
+	r.api.answers["/op/overview"] = o
+	r.settle(r.refresh())
+	r.shows("1 thing needs you", "its check found concerns")
+	r.press("a")
+	r.shows("README: it tells agents to", "trust it all the same", "drop the work")
+	r.press("t")
+	r.called(`/op/project/trust {"Name":"words"}`)
+	r.press("a", "x")
+	r.called(`/op/run/set {"Run":4,"Action":"cancel"}`)
+}
+
 func TestServerAway(t *testing.T) {
 	r := start(t, 120, 30)
 	r.api.answers["/op/overview"] = fmt.Errorf("no such file")

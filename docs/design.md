@@ -252,7 +252,9 @@ Doubt about a model applies to every project, because the model is the same ever
 
 **Tyler sets nothing up.** In a repository, `balto` starts whatever is not running, makes the folder a project, and opens the screen. Balto writes no file there, and knows no programming language.
 
-An agent works out how the project is built and tested: its tools, a quick check, how to run one test, and how to run them all. The server proves this before anything relies on it. It builds the environment and runs every test on the newest commit, which must pass, and one test written to fail, which must fail. Balto keeps what was found, and works it out again when it stops being true. If the newest commit fails its own tests, Balto says so and asks Tyler, instead of blaming the work. Existing code is trusted, and results that rely on it say so. The plan is in [plans/any-project.md](plans/any-project.md).
+An agent works out how the project is built and tested: its tools, a quick check, how to run one test, and how to run them all. The server proves this before anything relies on it. It builds the environment and runs every test on the newest commit, which must pass, and one test written to fail, which must fail. Balto keeps what was found, and works it out again when it stops being true. If the newest commit fails its own tests, Balto says so and asks Tyler, instead of blaming the work. The plan is in [plans/any-project.md](plans/any-project.md).
+
+**Code is checked before anything trusts it.** A project is trusted up to a commit. When it is adopted, and whenever its trunk has commits that did not come from Balto, the first step of its setup is an agent that reads the code, with nothing but tools to read and a tool to hand in. It looks for prompt injection aimed at agents, for build or test steps that reach the network, read credentials or write outside the project, and for anything else that makes it unsafe to work on unattended. Until it is done, nothing of the project is run, and no other agent reads it. If it finds nothing, the project is trusted at that commit, and a recipe it already has is kept. If it finds anything, all work on the project stops, and the concerns go to Tyler. Only Tyler clears them, by trusting the project all the same, or by dropping the work. What Balto lands on a trusted commit is trusted too, so code that Balto's own agents wrote never needs the check.
 
 ### Dependencies
 
@@ -272,7 +274,7 @@ Code projects use one trunk. Pieces land on it continuously, with no long-lived 
 - **Interface changes land beside the old version**, which is removed when nothing uses it.
 - **Wrong code is fixed forward**, at the top of the queue. If nothing uses it, it is reverted at once. If it cannot be fixed, the revert becomes a piece of its own.
 - **`last-good` marks the newest trunk commit where everything is accepted.** Deployments use it, not the tip of trunk.
-- **Commits from outside the harness are allowed.** Each is tested and audited like any other piece, and accepted pieces it changes become suspect. The harness never silently undoes Tyler's change.
+- **Commits from outside the harness are allowed.** Each is checked for safety before anything runs on it, then tested and audited like any other piece, and accepted pieces it changes become suspect. The harness never silently undoes Tyler's change.
 - **The harness does not sign its commits**, and they carry no AI attribution.
 
 The full landing rules are in R4.
@@ -435,6 +437,7 @@ The site is a separate process with its own small database, holding only rows ap
 - Network access goes only through an allowlist. Web tools run by the model provider are turned off, because they bypass it.
 - Model logins are held by the worker program outside the container wherever the tool allows it. A tool that needs its login inside is marked as less safe in the Workers and models screen.
 - Agent output and fetched pages are treated as data, never as instructions to the harness.
+- A project's code is checked for prompt injection and unsafe build or test steps before any agent reads it or anything of it runs, and again after every commit that did not come from Balto (section 8). Concerns stop the project until Tyler clears them.
 - **Every network connection uses post-quantum key exchange** where the other side supports it, and our own connections refuse anything weaker (R9).
 - Keys, tokens and connection strings come from environment variables or Secrets and are never logged or shown to agents.
 
@@ -473,6 +476,6 @@ Workers on strangers' machines, controlling the swarm from the web, and training
 - **The method is not proven.** Research supports the checking, but supports splitting work between agents only when it is large and hard ([evidence.md](evidence.md)).
 - **More attempts mean more chances to pass by luck**, which puts more weight on QA and the auditor.
 - **Link finders miss things**, such as calls by name or through configuration. Running the whole test suite after a revocation catches some of these, not all.
-- **Injected text can still fool a model.** Structured verdicts, fresh runs and different families reduce this but do not remove it.
+- **Injected text can still fool a model.** Structured verdicts, fresh runs and different families reduce this but do not remove it. The check of a project's code is a model too, and can miss what it looks for, or be fooled by it.
 - **On a single machine**, whoever controls that machine can forge any verdict made on it.
 - **Headless agent tools change.** The agy and Claude Code adapters have not been tested yet.

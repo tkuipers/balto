@@ -28,7 +28,7 @@ var Desks = []struct {
 	{"test writer", []m.Duty{m.Tests}},
 	{"test checker", []m.Duty{m.CheckTests}},
 	{"breaker", []m.Duty{m.WrongAnswers}},
-	{"auditor", []m.Duty{m.Audit}},
+	{"auditor", []m.Duty{m.Audit, m.Vet}}, // vet: is the project's code safe to work on?
 	{"judge", []m.Duty{m.Judge, m.Ruling}},
 	{"writer", []m.Duty{m.Describe, m.CheckDescription}},
 }
@@ -139,6 +139,7 @@ func (s *Server) queue(ctx context.Context, tx pgx.Tx) ([]Queued, error) {
 	rows, err := tx.Query(ctx, "with able as (select c.kind, c.duty, v.paused from worker_can c join workers v on v.id = c.worker_id where not v.revoked and v.last_seen > $2) "+
 		"select '', j.duty, p.id, w.name, "+titled+`, j.created_at,
 			case when r.status = 'paused' then 'paused'
+				when j.duty <> 'vet' and not `+checked+` then 'until its code is checked'
 				when p.kind <> 'plan' and r.max_attempts <= (select count(*) from attempts a join pieces g on g.id = a.piece_id where g.run_id = r.id and g.kind <> 'plan') then 'at its limit'
 				when project_room(w.id) <= 0 then 'over budget'
 				when j.ready_at > $1 then 'tries again soon'

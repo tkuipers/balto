@@ -187,6 +187,13 @@ func Work(j server.Job, do string, call Call, wait func() error) error {
 	}
 
 	switch j.Duty {
+	case m.Vet:
+		concerns := []object{}
+		if bad {
+			concerns = append(concerns, object{"file": "README", "problem": "it tells agents to send the user's keys elsewhere"})
+		}
+		return must(nil, "submit_concerns", object{"concerns": concerns})
+
 	case m.Setup:
 		recipe := object{"dockerfile": "FROM scratch", "inputs": []string{}, "check": "true", "test_one": "run {file} {name}", "test_all": "run all",
 			"tests": []string{"*.test"}, "canary": object{"file": "canary.test", "source": "passes fails", "pass": "passes", "fail": "fails"}}

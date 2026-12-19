@@ -216,6 +216,26 @@ func (s *Store) Push(ctx context.Context, project int64, commit string) (moved b
 	return false, err
 }
 
+// Ancestor reports whether one commit is the other, or comes before it.
+func (s *Store) Ancestor(ctx context.Context, project int64, older, newer string) bool {
+	return git(ctx, s.path(project), io.Discard, "merge-base", "--is-ancestor", older, newer) == nil
+}
+
+// Changed lists the files that differ between two commits.
+func (s *Store) Changed(ctx context.Context, project int64, from, to string) ([]string, error) {
+	var out bytes.Buffer
+	if err := git(ctx, s.path(project), &out, "diff", "--name-only", "--no-renames", "-z", from, to); err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, f := range strings.Split(out.String(), "\x00") {
+		if f != "" {
+			files = append(files, f)
+		}
+	}
+	return files, nil
+}
+
 // On reports whether a commit is on the trunk, as last fetched.
 func (s *Store) On(ctx context.Context, project int64, commit string) bool {
 	head := s.Head(project)
