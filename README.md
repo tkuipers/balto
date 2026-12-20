@@ -102,3 +102,7 @@ BALTO_RANDOM_SEED=123 go test -run TestRandomRuns ./internal/server   # repeat o
 | `tui-design` | https://github.com/diegomarino/tui-design | `bc81639` | MIT |
 | `dashboard-design` | https://github.com/d7mtg/dashboard-design | `c8ac077` | MIT |
 | `impeccable` | https://github.com/pbakaus/impeccable | `637e3ad` | Apache 2.0 |
+
+## Licence
+
+MIT + NO CLAUDE (MITNC-1.0), in [LICENSE](LICENSE): MIT terms for everyone except Anthropic. The skills under `design-skills/` are other people's work and keep their own licences.
