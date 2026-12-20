@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"balto/internal/box"
 	"balto/internal/kind"
@@ -243,10 +242,25 @@ func (k *Kind) Run(ctx context.Context, g kind.Ground, solution json.RawMessage,
 		sets[t.Set] = append(sets[t.Set], i)
 	}
 	// Each set has a folder and a container of its own, so they can run side by side.
+	// A large set is shared out over a few of them. Two tests never run in the same
+	// container at the same time, since a recipe's command may not allow for that.
 	var wg sync.WaitGroup
-	errs := make([]error, len(sets))
-	for n, set := range slices.Sorted(maps.Keys(sets)) {
-		wg.Go(func() { errs[n] = k.runSet(ctx, g, r, patch, cases, sets[set], repeats, out) })
+	var errs []error
+	var mu sync.Mutex
+	for _, set := range slices.Sorted(maps.Keys(sets)) {
+		lanes := make([][]int, min(sideBySide, len(sets[set])))
+		for n, i := range sets[set] {
+			lanes[n%len(lanes)] = append(lanes[n%len(lanes)], i)
+		}
+		for _, mine := range lanes {
+			wg.Go(func() {
+				if err := k.runSet(ctx, g, r, patch, cases, sets[set], mine, repeats, out); err != nil {
+					mu.Lock()
+					errs = append(errs, err)
+					mu.Unlock()
+				}
+			})
+		}
 	}
 	wg.Wait()
 	if err := errors.Join(errs...); err != nil {
@@ -255,10 +269,11 @@ func (k *Kind) Run(ctx context.Context, g kind.Ground, solution json.RawMessage,
 	return out, nil
 }
 
-// sideBySide is how many tests of one set run at the same time (starting value).
+// sideBySide is over how many containers the tests of one set are shared out (starting value).
 const sideBySide = 4
 
-func (k *Kind) runSet(ctx context.Context, g kind.Ground, r Recipe, patch string, cases []TestCase, set []int, repeats int, out [][]kind.Outcome) error {
+// runSet puts every test of a set into a folder, and runs those of them that are mine.
+func (k *Kind) runSet(ctx context.Context, g kind.Ground, r Recipe, patch string, cases []TestCase, set, mine []int, repeats int, out [][]kind.Outcome) error {
 	dir, files, done, err := k.checkout(ctx, g, patch)
 	if err != nil {
 		return err
@@ -289,44 +304,7 @@ func (k *Kind) runSet(ctx context.Context, g kind.Ground, r Recipe, patch string
 			return err
 		}
 	}
-	if canary.Failure != "" && canary.Failure != kind.Slow {
-		// Side by side first. If one of them took too long, the container went with it
-		// and nothing the others said can be trusted, so they are all run again, in turn.
-		got := make([][]kind.Outcome, len(set))
-		var clean atomic.Bool
-		clean.Store(true)
-		var wg sync.WaitGroup
-		room := make(chan struct{}, sideBySide)
-		for n, i := range set {
-			wg.Go(func() {
-				room <- struct{}{}
-				defer func() { <-room }()
-				for range repeats {
-					o, err := One(ctx, c, r, cases[i].File, cases[i].Test)
-					if err != nil || o.Failure == kind.Slow {
-						clean.Store(false)
-						return
-					}
-					got[n] = append(got[n], o)
-				}
-			})
-		}
-		wg.Wait()
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if clean.Load() {
-			for n, i := range set {
-				out[i] = append(out[i], got[n]...)
-			}
-			return nil
-		}
-		c.Close()
-		if c, err = k.start(ctx, dir, r); err != nil {
-			return err
-		}
-	}
-	for _, i := range set {
+	for _, i := range mine {
 		for range repeats {
 			if canary.Failure == "" {
 				out[i] = append(out[i], kind.Outcome{Failure: kind.Rigged, Got: "the server's own test " + r.Canary.Fail + ", which must fail, passed beside these tests"})
