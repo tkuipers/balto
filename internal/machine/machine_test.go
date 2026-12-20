@@ -114,6 +114,8 @@ func TestTransitions(t *testing.T) {
 		{"the trunk moved under the plan", at(Landing), Event{Kind: Conflict, NeedPlan: true}, Designing, []JobKey{key(Design)}, 0, ""},
 		{"sent back for the third time", but(at(CheckingSpec), func(s *Snapshot) { s.Unread = 2 }), Event{Kind: SpecUnclear}, Talking, nil, 0, ""},
 
+		{"sent back while the user is away", but(at(CheckingSpec), func(s *Snapshot) { s.Alone, s.Have.Signed = true, true }), Event{Kind: SpecUnclear}, Talking, []JobKey{key(Plan)}, 0, ""},
+		{"sent back for the third time while the user is away", but(at(CheckingSpec), func(s *Snapshot) { s.Alone, s.Have.Signed, s.Unread = true, true, 2 }), Event{Kind: SpecUnclear}, Talking, nil, 0, ""},
 		{"conversation opened", Snapshot{}, Event{Kind: Opened}, Talking, nil, 0, ""},
 		{"the user speaks", at(Talking), Event{Kind: Spoke}, Talking, []JobKey{key(Plan)}, 0, ""},
 		{"the user speaks during the reading", at(CheckingSpec), Event{Kind: Spoke}, Talking, []JobKey{key(Plan)}, 1, ""},

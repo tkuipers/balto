@@ -65,7 +65,7 @@ func Lock(tx *store.Tx, id int64) (*Piece, error) {
 	}
 	s.Have.PlanOK, s.Have.TestsOK, s.Have.AuditOK = row.PlanOK, row.TestsOK, row.AuditOK
 	s.Have.JudgesOK = append([]int{}, row.JudgesOK...)
-	s.Have.Replied, s.Have.Signed = row.Replied, row.Signed
+	s.Have.Replied, s.Have.Signed, s.Alone = row.Replied, row.Signed, row.Alone
 	if s.Blocked, p.Finishing, err = store.Waits(tx, id); err != nil {
 		return nil, err
 	}

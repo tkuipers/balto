@@ -138,6 +138,8 @@ Work starts with a conversation, not a prompt that Balto interprets alone. The p
 4. **A fresh auditor reads the spec cold**, looking for anything unclear, missing or untestable. What it finds goes back into the conversation.
 5. **Tyler signs off.** The architect takes over, and the swarm works on its own from there.
 
+**A spec handed over in advance needs nobody.** With a written spec and `--yes`, Tyler has signed off before the auditor reads it. The planner then answers everything the auditor finds by itself, from the code, and writes each choice Tyler might have made differently into the spec as an assumption. The two go back and forth alone until nothing is found, and the build starts. Tyler is asked only if the spec contradicts itself or cannot be built, or after three readings that still found something.
+
 A conversation can stop and continue days later. All of it is kept, so that the finished goal can be judged against what Tyler said.
 
 **A change to a finished or in-progress project**

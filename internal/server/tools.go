@@ -283,6 +283,7 @@ type PieceView struct {
 	Version  int         `json:"spec_version,omitempty"`
 	Messages []Message   `json:"messages,omitempty"`
 	Answered int64       `json:"answered_up_to,omitempty"` // messages after this one still need an answer
+	Alone    bool        `json:"unattended,omitempty"`     // the user is away: settle everything that can be settled without them
 	Existing []Feature   `json:"existing,omitempty"`
 	Changes  *ChangeList `json:"changes,omitempty"`
 }

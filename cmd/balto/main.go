@@ -44,7 +44,7 @@ const usage = `Usage:
   balto plan PROJECT --spec [--json]        the spec as it stands
   balto plan PROJECT --set-spec FILE        replace it with your own version
   balto plan PROJECT --sign-off             sign it off, and hand it over
-  balto plan PROJECT --from FILE [--yes]    start from a spec that is already written
+  balto plan PROJECT --from FILE [--yes]    start from a spec that is already written; --yes: build it without asking you
   balto plan PROJECT --run N | --new        which run to change, if several are in progress
   balto plan PROJECT --abandon
   balto changes PROJECT [--json]            what the analyst made of your last change

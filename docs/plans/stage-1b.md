@@ -24,7 +24,7 @@ The two flows are in design.md section 5, "From an idea to a run".
 1. **A change to a run in progress updates that run.** Its goal gets a new version of the spec. A change to a finished project starts a new run.
 2. **In 1b, a change that touches finished work stops and tells you so.** The analyst still lists it, but carrying it out needs 1c.
 3. **The 400-word limit on specs does not apply to the one you sign off**, since a whole project will not fit. It still applies to the spec of every piece below it.
-4. **A spec you have already written can skip the conversation.** The auditor still reads it cold. Adding `--yes` skips your sign-off too.
+4. **A spec you have already written can skip the conversation.** The auditor still reads it cold. Adding `--yes` skips your sign-off too, and the planner then settles what the auditor finds without you (changed on 2026-12-20; see design.md, section 5).
 5. **If the fault is in a piece that is already accepted, the work stops as Stuck** and asks you. Challenging accepted work is 1c.
 6. **The three design changes you approved are built here**: the check of tests against the spec, impl starting on a strong model, and a split needing a reason.
 

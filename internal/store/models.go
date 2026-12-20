@@ -59,6 +59,7 @@ type Piece struct {
 	Base          string
 	Stub          string
 	Unread        int
+	Alone         bool
 	ParentID      *int64
 	Position      *int
 	Depth         int

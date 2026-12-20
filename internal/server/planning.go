@@ -125,7 +125,7 @@ func (c *call) getConversation(ctx context.Context) (v PieceView, err error) {
 	}
 	switch c.a.Key.Duty {
 	case m.Plan:
-		v.Guidance = c.p.Guidance
+		v.Guidance, v.Alone = c.p.Guidance, c.p.Snap.Alone
 		if v.Messages, err = messages(ctx, c.tx, c.p.ID); err != nil || len(v.Messages) == 0 {
 			return
 		}
@@ -750,7 +750,10 @@ func (s *Server) OpenConversation(ctx context.Context, q OpenRequest) (opened bo
 		p.PinnedSpec = &id
 		kind := m.SpecSent
 		if q.Yes {
-			kind = m.SignedOff
+			kind, p.Snap.Alone = m.SignedOff, true
+			if err := store.Set[store.Piece](tx, piece, store.Fields{"alone": true}); err != nil {
+				return err
+			}
 		}
 		return s.byUser(ctx, tx, p, m.Event{Kind: kind})
 	})

@@ -67,6 +67,7 @@ create table pieces (
   base text not null default '', -- the commit it stands on
   stub text not null default '', -- the plan's empty functions, as a patch on that commit
   unread integer not null default 0,
+  alone boolean not null default false, -- a conversation: signed off in advance, the user is asked only as a last resort
   parent_id integer,
   position integer, -- among the pieces of its parent, from 1
   depth integer not null default 0,

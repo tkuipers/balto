@@ -238,6 +238,53 @@ func TestSignedOffWhenNothingIsUnclear(t *testing.T) {
 	}
 }
 
+// A spec signed off in advance is settled without the user: the planner answers
+// what the auditor found, and the spec is handed over once nothing is found.
+func TestSettledWithoutTheUser(t *testing.T) {
+	r := newRig(t)
+	w := r.connect("w", cheapA, strongB)
+	vague := &server.Spec{Title: "Vague", Requirements: []server.Requirement{{Text: "works"}}}
+	r.open(server.OpenRequest{Spec: vague, Yes: true})
+	r.do(w, r.claim(w)[m.CheckSpec], "")
+	if c := r.conv(); c.State != m.Talking || c.Waiting != "planner" {
+		t.Fatalf("the findings went to the user: %s, waiting for %s", c.State, c.Waiting)
+	}
+	j := r.claim(w)[m.Plan]
+	if a := r.tool(w, j, "get_piece", nil); !a.OK || !strings.Contains(string(a.Result), `"unattended":true`) {
+		t.Fatalf("the planner is not told that the user is away: %s", a.Result)
+	}
+	clear := server.Spec{Title: "Clear", Requirements: []server.Requirement{{Text: "small: 1=I"}}}
+	if a := r.tool(w, j, "update_spec", map[string]any{"base": 1, "spec": clear}); !a.OK {
+		t.Fatal(a.Error)
+	}
+	if a := r.tool(w, j, "say_ready", map[string]string{"text": "settled"}); !a.OK {
+		t.Fatal(a.Error)
+	}
+	if c := r.turn(w, nil); c.State != m.HandedOff || len(r.goals()) != 1 || r.goals()[0].Title != "Clear" {
+		t.Fatalf("%s %+v", c.State, r.goals())
+	}
+}
+
+// If the planner cannot settle it, the user is asked after all, and nothing is built.
+func TestUnsettledComesBackToUser(t *testing.T) {
+	r := newRig(t)
+	w := r.connect("w", cheapA, strongB)
+	vague := &server.Spec{Title: "Vague", Requirements: []server.Requirement{{Text: "works"}}}
+	r.open(server.OpenRequest{Spec: vague, Yes: true})
+	for range m.MaxReadings - 1 {
+		r.do(w, r.claim(w)[m.CheckSpec], "")
+		j := r.claim(w)[m.Plan]
+		r.tool(w, j, "get_piece", nil)
+		if a := r.tool(w, j, "say_ready", map[string]string{"text": "it is fine as it is"}); !a.OK {
+			t.Fatal(a.Error)
+		}
+	}
+	r.do(w, r.claim(w)[m.CheckSpec], "")
+	if c := r.conv(); c.State != m.Talking || c.Waiting != "you" || len(r.goals()) != 0 {
+		t.Fatalf("%s, waiting for %s, %d goals", c.State, c.Waiting, len(r.goals()))
+	}
+}
+
 // Leaving costs nothing: the conversation goes on after a week and a restart.
 func TestLeftForAWeek(t *testing.T) {
 	r := newRig(t)

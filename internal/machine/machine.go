@@ -150,6 +150,7 @@ type Snapshot struct {
 	Change    bool  // a conversation about a project that already has work in it
 	Late      bool  // the breaker breaks the finished solution, instead of writing wrong answers beforehand
 	Unread    int   // how often an auditor has sent the spec back since the user last did something
+	Alone     bool  // a conversation: the user handed over a written spec, signed off in advance, and is asked only as a last resort
 	Blocked   bool  // it waits for other pieces to be accepted before it starts
 	Setup     bool  // it works out how the project is built and tested, instead of building something
 	Unchecked bool  // setup: the project has code that nobody has checked yet
@@ -446,7 +447,7 @@ func Next(s Snapshot, e Event) (Decision, error) {
 			return refuse()
 		}
 		a.Unread = 0
-		if h.Signed = false; s.State == Stuck { // the user has stepped in, so everybody may try again
+		if h.Signed = s.Alone; s.State == Stuck { // the user has stepped in, so everybody may try again
 			h.Changes, a.Left, a.Failed, a.Lost = false, "", map[Role]int{}, 0
 		}
 		switch {
@@ -473,7 +474,9 @@ func Next(s Snapshot, e Event) (Decision, error) {
 		}
 	case SpecUnclear:
 		a.Unread++
-		a.State, h.Replied, h.Signed = Talking, a.Unread >= MaxReadings, false
+		// Signed off in advance, the planner settles what was found and sends it back
+		// by itself, and the sign-off stands until the readings run out.
+		a.State, h.Replied, h.Signed = Talking, a.Unread >= MaxReadings, s.Alone && a.Unread < MaxReadings
 	case ChangesSubmitted:
 		h.Changes = true
 	case ChangesApproved:
