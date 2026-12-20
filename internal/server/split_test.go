@@ -11,8 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"balto/internal/engine"
 	m "balto/internal/machine"
 	"balto/internal/server"
@@ -29,23 +27,12 @@ var splitSpec = server.Spec{Title: "Triple", Requirements: []server.Requirement{
 }}
 
 // splitProblems lists every broken rule of splitting in the database.
-func splitProblems(db *store.DB) ([]string, error) {
-	rows, err := db.Pool.Query(context.Background(), `
-		select 'piece ' || p.id || ' is ' || p.state || ' while its piece ' || c.id || ' is ' || c.state from pieces p join pieces c on c.parent_id = p.id
-			where p.state <> 'waiting' and c.state not in ('accepted', 'withdrawn')
-		union all select 'piece ' || p.id || ' has a job while it waits for piece ' || a.after_id from pieces p join piece_after a on a.piece_id = p.id
-			join pieces b on b.id = a.after_id where b.state <> 'accepted' and exists (select from jobs where piece_id = p.id and status in ('ready', 'leased'))
-		union all select 'piece ' || p.id || ' waits, but none of its pieces is open' from pieces p
-			where p.state = 'waiting' and not exists (select from pieces c where c.parent_id = p.id and c.state not in ('accepted', 'withdrawn'))
-		union all select 'piece ' || p.id || ' is designing with no job and nothing to wait for' from pieces p
-			where p.state = 'designing' and not exists (select from jobs where piece_id = p.id and status in ('ready', 'leased'))
-			and not exists (select from piece_after a join pieces b on b.id = a.after_id where a.piece_id = p.id and b.state <> 'accepted')
-		union all select 'run ' || r.id || ' finished before its goal' from runs r join pieces g on g.run_id = r.id and g.kind = 'goal'
-			where r.status = 'finished' and g.state <> 'accepted'`)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, pgx.RowTo[string])
+func splitProblems(db *store.DB) (bad []string, err error) {
+	err = db.Read(context.Background(), func(tx *store.Tx) (err error) {
+		bad, err = store.SplitProblems(tx)
+		return err
+	})
+	return
 }
 
 func (r *rig) splitRules() {
@@ -111,13 +98,14 @@ func (r *rig) is(piece int64, st m.State) func() bool {
 // events lists a piece's transitions with their ids.
 func (r *rig) transitions(piece int64) map[string][]int64 {
 	r.Helper()
-	rows, err := r.db.Pool.Query(ctx, "select event, id from transitions where piece_id = $1 order by id", piece)
-	r.ok(err)
 	out := map[string][]int64{}
-	var ev string
-	var id int64
-	_, err = pgx.ForEachRow(rows, []any{&ev, &id}, func() error { out[ev] = append(out[ev], id); return nil })
-	r.ok(err)
+	r.ok(r.db.Read(ctx, func(tx *store.Tx) error {
+		all, err := store.Find[store.Transition](tx, store.Where{"piece_id": piece}, "id")
+		for _, t := range all {
+			out[t.Event] = append(out[t.Event], t.ID)
+		}
+		return err
+	}))
 	return out
 }
 
@@ -185,10 +173,10 @@ func TestSplitRefusals(t *testing.T) {
 		t.Fatalf("%+v", a.Error)
 	}
 
-	_, err = r.db.Pool.Exec(ctx, "alter table pieces drop constraint placed")
-	r.ok(err)
-	_, err = r.db.Pool.Exec(ctx, "update pieces set depth = 12 where id = $1", goal)
-	r.ok(err)
+	// A goal is never this deep, so the rule that says so is set aside for the test.
+	r.ok(r.db.Write(ctx, "x", func(tx *store.Tx) error {
+		return store.Unchecked(tx, func() error { return store.Set[store.Piece](tx, goal, store.Fields{"depth": 12}) })
+	}))
 	if a := r.tool(w, j, "submit_split", twoPieces(splitSpec)); a.OK || a.Error.Code != "too_deep" {
 		t.Fatalf("%+v", a.Error)
 	}
@@ -307,20 +295,19 @@ func TestSplitWrongCombination(t *testing.T) {
 	// The final check reads afresh that every piece is accepted.
 	tree := r.tree(run)
 	undo := errors.New("undo")
-	for piece, c := range map[int64]struct{ sql, want string }{
-		goal:          {"update pieces set state = 'building' where id = $1", "a piece of it is not accepted"},
-		tree[3].Piece: {"update pieces set state = 'building' where id = $1", "a piece that it comes after is not accepted"},
+	for piece, want := range map[int64]string{
+		goal:          "a piece of it is not accepted",
+		tree[3].Piece: "a piece that it comes after is not accepted",
 	} {
 		changed := tree[2].Piece
 		if piece == tree[3].Piece {
 			changed = tree[1].Piece
 		}
-		err := r.db.Tx(ctx, "x", func(tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, c.sql, changed)
+		err := r.db.Write(ctx, "x", func(tx *store.Tx) error {
+			r.ok(store.Set[store.Piece](tx, changed, store.Fields{"state": "building"}))
+			got, err := engine.AcceptProblems(tx, piece)
 			r.ok(err)
-			got, err := engine.AcceptProblems(ctx, tx, piece)
-			r.ok(err)
-			if !slices.Contains(got, c.want) {
+			if !slices.Contains(got, want) {
 				t.Errorf("piece %d: %q", piece, got)
 			}
 			return undo
@@ -337,7 +324,13 @@ func TestSplitStuck(t *testing.T) {
 	w := r.connect("w", cheapA, strongB)
 	run, goal := r.start(splitSpec)
 	position := func(piece int64) (n int) {
-		r.db.Pool.QueryRow(ctx, "select coalesce(position, 0) from pieces where id = $1", piece).Scan(&n)
+		r.db.Read(ctx, func(tx *store.Tx) error {
+			p, err := store.Get[store.Piece](tx, piece)
+			if err == nil && p.Position != nil {
+				n = *p.Position
+			}
+			return err
+		})
 		return
 	}
 	silent := func(j server.Job) string {
@@ -428,11 +421,19 @@ func TestSplitLastTwoTogether(t *testing.T) {
 	tree := r.tree(run)
 	first, last := tree[1].Piece, tree[3].Piece
 	r.stepUntil(w, splitDesign, r.is(first, m.Accepted))
-	held := func() int {
-		_, err := r.db.Pool.Exec(ctx, `update test_runs set status = 'running', lease_until = '3000-01-01' where purpose = 'landing' and status = 'queued' and piece_id <> $1`, first)
-		r.ok(err)
-		var n int
-		r.ok(r.db.Pool.QueryRow(ctx, "select count(*) from test_runs where purpose = 'landing' and lease_until = '3000-01-01'").Scan(&n))
+	never := time.Date(3000, 1, 1, 0, 0, 0, 0, time.UTC)
+	held := func() (n int) {
+		r.ok(r.db.Write(ctx, "x", func(tx *store.Tx) error {
+			queued, err := store.Find[store.TestRun](tx, store.Where{"purpose": "landing", "status": "queued"})
+			r.ok(err)
+			for _, q := range queued {
+				if q.PieceID != first {
+					r.ok(store.Set[store.TestRun](tx, q.ID, store.Fields{"status": "running", "lease_until": never}))
+				}
+			}
+			n, err = store.Count[store.TestRun](tx, store.Where{"purpose": "landing", "lease_until": never})
+			return err
+		}))
 		return n
 	}
 	for range 120 {
@@ -448,8 +449,10 @@ func TestSplitLastTwoTogether(t *testing.T) {
 		r.tests()
 		r.clock = r.clock.Add(20 * time.Second)
 	}
-	_, err := r.db.Pool.Exec(ctx, "update test_runs set status = 'queued', lease_until = null where lease_until = '3000-01-01'")
-	r.ok(err)
+	r.ok(r.db.Write(ctx, "x", func(tx *store.Tx) error {
+		_, err := store.SetWhere[store.TestRun](tx, store.Where{"lease_until": never}, store.Fields{"status": "queued", "lease_until": nil})
+		return err
+	}))
 	var wg sync.WaitGroup
 	for range 2 {
 		wg.Go(func() {

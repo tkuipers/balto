@@ -10,11 +10,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"balto/internal/engine"
 	"balto/internal/kind"
 	m "balto/internal/machine"
+	"balto/internal/store"
 )
 
 type wrongAnswer struct {
@@ -55,8 +54,8 @@ type findings struct {
 // Recover queues the test runs that the last server was doing when it ended.
 // Only one server is ever active, so at startup nobody else can be doing them.
 func (s *Server) Recover(ctx context.Context) error {
-	return s.db.Tx(ctx, "recover", func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, "update test_runs set status = 'queued' where status = 'running'")
+	return s.db.Write(ctx, "recover", func(tx *store.Tx) error {
+		_, err := store.SetWhere[store.TestRun](tx, store.Where{"status": "running"}, store.Fields{"status": "queued"})
 		return err
 	})
 }
@@ -95,8 +94,8 @@ func (s *Server) notRun(ctx context.Context, w *work, err error) error {
 
 // later gives up on a run for now. The machinery failed, not the work, so it is tried again after a while.
 func (s *Server) later(ctx context.Context, w *work, wait time.Duration) error {
-	return s.db.Tx(ctx, "test later", func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, "update test_runs set lease_until = $3 where id = $1 and lease = $2 and status = 'running'", w.ID, w.Lease, s.now().Add(wait))
+	return s.db.Write(ctx, "test later", func(tx *store.Tx) error {
+		_, err := store.SetWhere[store.TestRun](tx, store.Where{"id": w.ID, "lease": w.Lease, "status": "running"}, store.Fields{"lease_until": s.now().Add(wait)})
 		return err
 	})
 }
@@ -106,39 +105,31 @@ var errIdle = errors.New("no test run is waiting")
 // claimRun takes the oldest test run that may start. Nothing of a project is run
 // until its code is checked, and nothing but a recipe's proof while its recipe is
 // being worked out. A project lands one piece at a time, in the order they became
-// ready. One server claims one run at a time, so what another claim has just
+// ready. Only one transaction writes at a time, so what another claim has just
 // taken is always seen.
 func (s *Server) claimRun(ctx context.Context) (*work, error) {
-	// Most of the time nothing waits, and finding that out needs no transaction.
+	// Most of the time nothing waits, and finding that out needs no writing transaction.
 	var waiting bool
-	if err := s.db.Pool.QueryRow(ctx, "select exists (select from test_runs where status = 'queued' or (status = 'running' and lease_until <= $1))", s.now()).Scan(&waiting); err != nil || !waiting {
+	if err := s.db.Read(ctx, func(tx *store.Tx) (err error) {
+		waiting, err = store.Waiting(tx, s.now())
+		return err
+	}); err != nil || !waiting {
 		return nil, err
 	}
 	s.claiming.Lock()
 	defer s.claiming.Unlock()
 	var w *work
-	err := s.db.Tx(ctx, "test claim", func(tx pgx.Tx) error {
+	err := s.db.Write(ctx, "test claim", func(tx *store.Tx) error {
 		w = &work{}
 		now := s.now()
-		err := tx.QueryRow(ctx, `update test_runs set status = 'running', lease = lease + 1, lease_until = $2 where id = (
-				select t.id from test_runs t join pieces p on p.id = t.piece_id join runs r on r.id = p.run_id join projects w on w.id = r.project_id
-				where (r.status = 'active' or (r.status = 'planning' and p.kind = 'setup')) and `+checked+`
-
-					and (t.status = 'queued' or (t.status = 'running' and t.lease_until <= $1))
-					and (t.purpose = 'proving' or not exists (select from pieces q join runs u on u.id = q.run_id
-						where u.project_id = r.project_id and q.kind = 'setup' and q.state not in ('accepted', 'withdrawn')))
-					and (t.purpose <> 'landing' or not exists (select from test_runs o join pieces q on q.id = o.piece_id join runs u on u.id = q.run_id
-						where u.project_id = r.project_id and o.purpose = 'landing' and o.id <> t.id and o.status in ('queued', 'running')
-							and ((o.id < t.id and u.status = 'active') or (o.status = 'running' and o.lease_until > $1))))
-				order by t.id limit 1 for no key update of t skip locked)
-			returning id, piece_id, result_id, purpose, attempt_id, tests_attempt, lease`, now, now.Add(s.cfg.RunLease)).
-			Scan(&w.ID, &w.Piece, &w.Result, &w.Purpose, &w.Attempt, &w.TestsAttempt, &w.Lease)
-		if errors.Is(err, pgx.ErrNoRows) {
+		r, err := store.ClaimRun(tx, now, now.Add(s.cfg.RunLease))
+		if errors.Is(err, store.ErrNotFound) {
 			return errIdle // nothing to commit
 		}
 		if err != nil {
 			return err
 		}
+		w.ID, w.Piece, w.Result, w.Purpose, w.Attempt, w.TestsAttempt, w.Lease = r.ID, r.PieceID, r.ResultID, r.Purpose, r.AttemptID, r.TestsAttempt, r.Lease
 		return s.load(ctx, tx, w)
 	})
 	if errors.Is(err, errIdle) {
@@ -147,47 +138,36 @@ func (s *Server) claimRun(ctx context.Context) (*work, error) {
 	return w, err
 }
 
-func (s *Server) load(ctx context.Context, tx pgx.Tx, w *work) error {
-	var work string
-	err := tx.QueryRow(ctx, `select r.solution, r.failing, j.kind, j.id, p.base, p.stub, exists (select from pieces where parent_id = p.id and state <> 'withdrawn'),
-			j.recipe_base, (select solution from results where id = j.recipe_id)
-		from results r join pieces p on p.id = r.piece_id
-		join runs u on u.id = p.run_id join projects j on j.id = u.project_id where r.id = $1`, w.Result).Scan(&w.solution, &w.failing, &work, &w.ground.Project, &w.ground.Base, &w.ground.Empty, &w.finishing,
-		&w.recipeBase, &w.ground.Recipe)
+func (s *Server) load(ctx context.Context, tx *store.Tx, w *work) error {
+	g, err := store.GroundOf(tx, w.Result)
 	if err != nil {
 		return err
 	}
-	if w.kind, err = s.kind(work); err != nil {
+	w.solution, w.failing, w.ground.Project, w.ground.Base, w.ground.Empty, w.finishing = g.Solution, g.Failing, g.Project, g.Base, g.Stub, g.Finishing
+	w.recipeBase, w.ground.Recipe = g.RecipeBase, g.Recipe
+	if w.kind, err = s.kind(g.Kind); err != nil {
 		return err
 	}
 	// An audit run tries only that attempt's new tests.
-	sql, arg := "select id, kind, requirement, body, already_passes from ("+engine.ActiveTests+") t order by id", w.Piece
 	if w.Purpose == "audit" {
-		sql, arg = "select id, kind, requirement, body, already_passes from tests where attempt_id = $1 and valid is null order by id", *w.Attempt
+		w.tests, err = testCases(store.Find[store.Test](tx, store.Where{"attempt_id": *w.Attempt, "valid": nil}, "id"))
+	} else {
+		w.tests, err = testCases(store.ActiveTests(tx, w.Piece))
 	}
-	rows, err := tx.Query(ctx, sql, arg)
 	if err != nil {
-		return err
-	}
-	if w.tests, err = pgx.CollectRows(rows, pgx.RowToStructByPos[TestCase]); err != nil {
 		return err
 	}
 	for _, t := range w.tests {
 		w.bodies = append(w.bodies, t.Body)
 	}
-	if rows, err = tx.Query(ctx, `select a.requirement, a.solution from wrong_answers a join pieces p on p.wrong_attempt = a.attempt_id
-		where p.id = $1 order by a.id`, w.Piece); err != nil {
-		return err
-	}
-	if w.wrong, err = pgx.CollectRows(rows, pgx.RowToStructByPos[wrongAnswer]); err != nil {
-		return err
-	}
-	rows, err = tx.Query(ctx, `select number from requirements where not judged and spec_id =
-		(select id from specs where piece_id = $1 order by version desc limit 1) order by number`, w.Piece)
+	wrong, err := store.WrongAnswers(tx, w.Piece)
 	if err != nil {
 		return err
 	}
-	w.tested, err = pgx.CollectRows(rows, pgx.RowTo[int])
+	for _, a := range wrong {
+		w.wrong = append(w.wrong, wrongAnswer{Requirement: a.Requirement, Solution: a.Solution})
+	}
+	w.tested, err = store.Tested(tx, w.Piece)
 	return err
 }
 
@@ -370,24 +350,19 @@ func (w *work) testTheTests(ctx context.Context, f *findings) (string, error) {
 
 // question counts the hidden tests that failed, and reports whether one has now
 // failed twice without a ruling on it.
-func question(ctx context.Context, tx pgx.Tx, w *work, f findings) (bool, error) {
+func question(ctx context.Context, tx *store.Tx, w *work, f findings) (bool, error) {
 	var failed []int64
 	for _, t := range w.tests {
 		if t.Kind != "example" && f.results[t.ID].Failure != "" {
 			failed = append(failed, t.ID)
 		}
 	}
-	tag, err := tx.Exec(ctx, "update tests set failed_times = failed_times + 1 where id = any($1) and not ruled", failed)
-	if err != nil || tag.RowsAffected() == 0 {
-		return false, err
-	}
-	tag, err = tx.Exec(ctx, "update tests set questioned = true where id = any($1) and not ruled and failed_times >= 2", failed)
-	return tag.RowsAffected() > 0, err
+	return store.CountFailures(tx, failed)
 }
 
 func (s *Server) finishRun(ctx context.Context, w *work, f findings) error {
-	return s.db.Tx(ctx, "test done "+w.Purpose, func(tx pgx.Tx) error {
-		p, err := engine.Lock(ctx, tx, w.Piece, w.Purpose == "landing")
+	return s.db.Write(ctx, "test done "+w.Purpose, func(tx *store.Tx) error {
+		p, err := engine.Lock(tx, w.Piece)
 		if err != nil {
 			return err
 		}
@@ -396,13 +371,11 @@ func (s *Server) finishRun(ctx context.Context, w *work, f findings) error {
 			status = "failed"
 		}
 		// A run that was cancelled, or taken over after its lease ran out, changes nothing.
-		tag, err := tx.Exec(ctx, "update test_runs set status = $3, ended_at = $4 where id = $1 and lease = $2 and status = 'running'",
-			w.ID, w.Lease, status, s.now())
-		if err != nil || tag.RowsAffected() == 0 {
+		if ok, err := store.FinishRun(tx, w.ID, w.Lease, status, s.now()); err != nil || !ok {
 			return err
 		}
 		for id, o := range f.results {
-			if _, err := tx.Exec(ctx, "insert into test_results values ($1, $2, $3, $4, $5) on conflict do nothing", w.ID, id, o.Failure == "", o.Failure, o.Got); err != nil {
+			if err := store.PutResult(tx, store.TestResult{RunID: w.ID, TestID: id, Passed: o.Failure == "", Failure: o.Failure, Got: o.Got}, false); err != nil {
 				return err
 			}
 		}
@@ -416,7 +389,7 @@ func (s *Server) finishRun(ctx context.Context, w *work, f findings) error {
 		switch {
 		case w.Purpose == "audit":
 			for _, t := range w.tests {
-				if _, err := tx.Exec(ctx, "update tests set valid = $2 where id = $1", t.ID, !f.unfit[t.ID]); err != nil {
+				if err := store.Set[store.Test](tx, t.ID, store.Fields{"valid": !f.unfit[t.ID]}); err != nil {
 					return err
 				}
 			}
@@ -432,7 +405,7 @@ func (s *Server) finishRun(ctx context.Context, w *work, f findings) error {
 			ev.Reason = "before landing: " + f.failed
 		case w.Purpose == "landing":
 			ev.Event.Kind = m.LandingPassed
-			if _, err := tx.Exec(ctx, "update landings set status = 'landed' where piece_id = $1 and status in ('pending', 'blocked')", w.Piece); err != nil {
+			if _, err := store.SetWhere[store.Landing](tx, store.Where{"piece_id": w.Piece, "status": []string{"pending", "blocked"}}, store.Fields{"status": "landed"}); err != nil {
 				return err
 			}
 		case questioned:
@@ -442,6 +415,6 @@ func (s *Server) finishRun(ctx context.Context, w *work, f findings) error {
 		default:
 			ev.Event.Kind = m.TestingPassed
 		}
-		return engine.Apply(ctx, tx, p, ev, s.now())
+		return engine.Apply(tx, p, ev, s.now())
 	})
 }

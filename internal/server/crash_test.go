@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -19,9 +18,9 @@ import (
 	"balto/internal/client"
 	"balto/internal/engine"
 	m "balto/internal/machine"
-	"balto/internal/pgtest"
 	"balto/internal/server"
 	"balto/internal/store"
+	"balto/internal/testkit"
 	"balto/internal/worker"
 )
 
@@ -47,8 +46,8 @@ type host struct {
 }
 
 func newHost(t *testing.T, hook func(stage, name string) error) *host {
-	first, url := pgtest.DB(t)
-	first.Close()
+	// The first stays open, so that the database in memory outlives every server.
+	url := testkit.DB(t).Path()
 	h := &host{t: t, url: url, hook: hook, again: make(chan struct{}, 1)}
 	h.ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { (*h.handler.Load()).ServeHTTP(w, r) }))
 	h.start()
@@ -72,12 +71,12 @@ func newHost(t *testing.T, hook func(stage, name string) error) *host {
 }
 
 func (h *host) start() {
-	db, err := store.Open(ctx, h.url)
+	db, err := store.Open(h.url)
 	if err != nil {
 		h.t.Error(err)
 		return
 	}
-	// The old server's lock goes only when Postgres notices that its connection has closed.
+	// The old server's lock goes when it has closed the database.
 	for err = db.BecomeServer(ctx); errors.Is(err, store.ErrAnotherServer); err = db.BecomeServer(ctx) {
 		time.Sleep(time.Millisecond)
 	}
@@ -134,14 +133,20 @@ func (h *host) wait(piece int64) server.PieceDetail {
 	var d server.PieceDetail
 	// Asking the server for the whole piece every few milliseconds would be most of
 	// the work that the database does here, so only its state is watched.
-	look, err := pgxpool.New(ctx, h.url)
+	look, err := store.Open(h.url)
 	if err != nil {
 		h.t.Fatal(err)
 	}
 	defer look.Close()
 	for end := time.Now().Add(60 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
 		var state m.State
-		if err := look.QueryRow(ctx, "select state from pieces where id = $1", piece).Scan(&state); err != nil {
+		if err := look.Read(ctx, func(tx *store.Tx) error {
+			p, err := store.Get[store.Piece](tx, piece)
+			if err == nil {
+				state = m.State(p.State)
+			}
+			return err
+		}); err != nil {
 			h.t.Fatal(err)
 		}
 		if state == m.Accepted || state == m.Stuck {
@@ -245,7 +250,7 @@ func TestHangingAgent(t *testing.T) {
 // The server crashes just before, then just after, the first commit, the second, and so on.
 func TestCrashAtEveryCommit(t *testing.T) {
 	together(t)
-	if !pgtest.Thorough() {
+	if !testkit.Thorough() {
 		t.Skip("slow; TestCrashAtSomeCommits covers a sample. Set BALTO_THOROUGH for all of them")
 	}
 	crashAtEveryCommit(t, 4, spec, &worker.Fake{}, func(h *host, d server.PieceDetail) string {
@@ -298,7 +303,7 @@ func TestCrashAtEveryCommitWhileSplitting(t *testing.T) {
 		}
 		return ""
 	}
-	if pgtest.Thorough() {
+	if testkit.Thorough() {
 		crashAtEveryCommit(t, 2, splitSpec, fake, check)
 		return
 	}

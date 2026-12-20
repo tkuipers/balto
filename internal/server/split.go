@@ -3,15 +3,13 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
-	"github.com/jackc/pgx/v5"
-
 	"balto/internal/engine"
 	m "balto/internal/machine"
+	"balto/internal/store"
 )
 
 // Limits on splitting (starting values).
@@ -44,35 +42,12 @@ type Split struct {
 
 // PieceInfo is what others may know of a piece: what it is for, and once it is
 // accepted, its interface and description.
-type PieceInfo struct {
-	Piece       int64   `json:"piece"`
-	Position    int     `json:"position,omitempty"`
-	Title       string  `json:"title"`
-	State       m.State `json:"state"`
-	Interface   string  `json:"interface,omitempty"`
-	Summary     string  `json:"summary,omitempty"`
-	Description string  `json:"description,omitempty"`
-}
-
-func pieceInfo(ctx context.Context, tx pgx.Tx, where string, arg int64) ([]PieceInfo, error) {
-	rows, err := tx.Query(ctx, `select p.id, coalesce(p.position, 0), `+titled+`, p.state, coalesce(l.interface, ''), coalesce(d.summary, ''), coalesce(d.body, '')
-		from pieces p left join plans l on l.id = p.plan_id and p.state = 'accepted'
-		left join descriptions d on d.id = p.description_id and p.state = 'accepted'
-		where `+where+` order by p.id`, arg)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[PieceInfo])
-}
+type PieceInfo = store.PieceInfo
 
 // lastSplit returns the split of a piece that was approved last, if any.
-func lastSplit(ctx context.Context, tx pgx.Tx, piece int64) (*Split, error) {
-	var b []byte
-	err := tx.QueryRow(ctx, `select l.split from plans l where l.piece_id = $1 and l.split is not null
-		and exists (select from verdicts v where v.plan_id = l.id and v.duty = 'plan_review' and v.passed) order by l.id desc limit 1`, piece).Scan(&b)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	} else if err != nil {
+func lastSplit(ctx context.Context, tx *store.Tx, piece int64) (*Split, error) {
+	b, err := store.LastSplit(tx, piece)
+	if err != nil || b == nil {
 		return nil, err
 	}
 	sp := &Split{}
@@ -80,20 +55,21 @@ func lastSplit(ctx context.Context, tx pgx.Tx, piece int64) (*Split, error) {
 }
 
 // planSplit returns the split that a plan makes, or nil for an ordinary plan.
-func planSplit(ctx context.Context, tx pgx.Tx, plan *int64) (*Split, error) {
-	var b []byte
-	if err := tx.QueryRow(ctx, "select split from plans where id = $1", plan).Scan(&b); err != nil || b == nil {
+func planSplit(ctx context.Context, tx *store.Tx, plan *int64) (*Split, error) {
+	if plan == nil {
+		return nil, store.ErrNotFound
+	}
+	l, err := store.Get[store.Plan](tx, *plan)
+	if err != nil || l.Split == nil {
 		return nil, err
 	}
 	sp := &Split{}
-	return sp, json.Unmarshal(b, sp)
+	return sp, json.Unmarshal(l.Split, sp)
 }
 
 // rounds counts how often a piece has been split since its spec last changed.
-func rounds(ctx context.Context, tx pgx.Tx, piece int64) (n int, err error) {
-	err = tx.QueryRow(ctx, `select count(*) from transitions where piece_id = $1 and to_state = 'waiting' and from_state <> 'waiting'
-		and id > coalesce((select max(id) from transitions where piece_id = $1 and event = 'spec_changed'), 0)`, piece).Scan(&n)
-	return
+func rounds(ctx context.Context, tx *store.Tx, piece int64) (int, error) {
+	return store.Splits(tx, piece)
 }
 
 func (c *call) submitSplit(ctx context.Context, args json.RawMessage) (any, error) {
@@ -174,41 +150,45 @@ func (c *call) submitSplit(ctx context.Context, args json.RawMessage) (any, erro
 			return nil, refuse("bad_split", "piece %d is named for every requirement, so it is as large as this one", i+1)
 		}
 	}
-	var id int64
-	if err := c.tx.QueryRow(ctx, `insert into plans (piece_id, attempt_id, interface, approach, constraints, split) values ($1, $2, '', '', '', $3) returning id`,
-		c.p.ID, c.a.ID, in).Scan(&id); err != nil {
+	split, err := json.Marshal(in)
+	if err != nil {
 		return nil, err
 	}
-	return none{}, c.apply(ctx, m.PlanSubmitted, id, "")
+	l := store.Plan{PieceID: c.p.ID, AttemptID: c.a.ID, Split: split}
+	if err := store.Add(c.tx, &l); err != nil {
+		return nil, err
+	}
+	return none{}, c.apply(ctx, m.PlanSubmitted, l.ID, "")
 }
 
 // makePieces creates the pieces of an approved split. Each starts when the pieces it comes after are accepted.
 func (c *call) makePieces(ctx context.Context, sp *Split) error {
-	var last int
-	if err := c.tx.QueryRow(ctx, "select coalesce(max(position), 0) from pieces where parent_id = $1", c.p.ID).Scan(&last); err != nil {
+	last, err := store.LastPosition(c.tx, c.p.ID)
+	if err != nil {
 		return err
 	}
 	made := []int64{}
 	for i, x := range sp.Pieces {
-		var id int64
-		if err := c.tx.QueryRow(ctx, `insert into pieces (run_id, kind, parent_id, position, depth, created_at) values ($1, 'piece', $2, $3, $4, $5) returning id`,
-			c.p.RunID, c.p.ID, last+i+1, c.p.Depth+1, c.s.now()).Scan(&id); err != nil {
+		at := last + i + 1
+		row := store.Piece{RunID: c.p.RunID, Kind: "piece", ParentID: &c.p.ID, Position: &at, Depth: c.p.Depth + 1, CreatedAt: c.s.now()}
+		if err := store.Add(c.tx, &row); err != nil {
 			return err
 		}
+		id := row.ID
 		if _, _, err := c.s.saveSpec(ctx, c.tx, id, Spec{Title: x.Title, Requirements: x.Requirements, OutOfScope: x.OutOfScope}, "server", &c.p.SpecID); err != nil {
 			return err
 		}
 		for _, a := range x.After {
-			if _, err := c.tx.Exec(ctx, "insert into piece_after values ($1, $2) on conflict do nothing", id, made[a-1]); err != nil {
+			if err := store.AddAfter(c.tx, id, made[a-1]); err != nil {
 				return err
 			}
 		}
 		made = append(made, id)
-		q, err := engine.Lock(ctx, c.tx, id, false)
+		q, err := engine.Lock(c.tx, id)
 		if err != nil {
 			return err
 		}
-		if err := engine.Apply(ctx, c.tx, q, engine.Change{Event: m.Event{Kind: m.Created}, Reason: fmt.Sprintf("split from piece %d", c.p.ID)}, c.s.now()); err != nil {
+		if err := engine.Apply(c.tx, q, engine.Change{Event: m.Event{Kind: m.Created}, Reason: fmt.Sprintf("split from piece %d", c.p.ID)}, c.s.now()); err != nil {
 			return err
 		}
 	}
@@ -216,19 +196,17 @@ func (c *call) makePieces(ctx context.Context, sp *Split) error {
 }
 
 // withdrawBelow withdraws every piece below this one that is not accepted yet.
-func (s *Server) withdrawBelow(ctx context.Context, tx pgx.Tx, piece int64, kind m.Kind, reason string) error {
-	below, err := ids(ctx, tx, `with recursive below as (select id from pieces where parent_id = $1
-			union all select p.id from pieces p join below b on p.parent_id = b.id)
-		select b.id from below b join pieces p on p.id = b.id where p.state not in ('accepted', 'withdrawn') order by b.id`, piece)
+func (s *Server) withdrawBelow(ctx context.Context, tx *store.Tx, piece int64, kind m.Kind, reason string) error {
+	below, err := store.Below(tx, piece)
 	if err != nil {
 		return err
 	}
 	for _, id := range below {
-		p, err := engine.Lock(ctx, tx, id, false)
+		p, err := engine.Lock(tx, id)
 		if err != nil {
 			return err
 		}
-		if err := engine.Apply(ctx, tx, p, engine.Change{Event: m.Event{Kind: kind}, Reason: reason}, s.now()); err != nil {
+		if err := engine.Apply(tx, p, engine.Change{Event: m.Event{Kind: kind}, Reason: reason}, s.now()); err != nil {
 			return err
 		}
 	}
@@ -236,30 +214,12 @@ func (s *Server) withdrawBelow(ctx context.Context, tx pgx.Tx, piece int64, kind
 }
 
 // TreeLine is one piece of a run, with its place among the others.
-type TreeLine struct {
-	Piece    int64   `json:"piece"`
-	Parent   *int64  `json:"parent,omitempty"`
-	Depth    int     `json:"depth"`
-	Position int     `json:"position,omitempty"`
-	Title    string  `json:"title"`
-	State    m.State `json:"state"`
-	After    []int64 `json:"after,omitempty"` // the pieces it comes after
-}
-
-func treeLines(ctx context.Context, tx pgx.Tx, where string, arg int64) ([]TreeLine, error) {
-	rows, err := tx.Query(ctx, `select p.id, p.parent_id, p.depth, coalesce(p.position, 0), `+titled+`, p.state,
-			coalesce((select array_agg(after_id order by after_id) from piece_after where piece_id = p.id), '{}')
-		from pieces p where `+where+` order by p.id`, arg)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[TreeLine])
-}
+type TreeLine = store.TreeLine
 
 // Tree lists every piece of a run, each followed by its own pieces.
 func (s *Server) Tree(ctx context.Context, run int64) (lines []TreeLine, err error) {
-	err = s.db.Tx(ctx, "tree", func(tx pgx.Tx) error {
-		all, err := treeLines(ctx, tx, "p.run_id = $1 and p.kind <> 'plan'", run)
+	err = s.db.Read(ctx, func(tx *store.Tx) error {
+		all, err := store.TreeOfRun(tx, run)
 		if err != nil {
 			return err
 		}

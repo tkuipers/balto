@@ -122,7 +122,7 @@ Reasons a piece becomes **Suspect**: something it uses was challenged, revoked o
 
 A piece in either state cannot be used, published, deployed or counted as done. Section 9 covers the details.
 
-**Two events at once.** Accepting a piece and challenging a result both lock the project first. A piece is accepted only if every result it uses, and every child, is accepted at that same moment.
+**Two events at once.** Only one transaction changes anything at a time, so accepting a piece and challenging a result never overlap. A piece is accepted only if every result it uses, and every child, is accepted at that same moment.
 
 Every transition is logged with its reason and evidence. That log explains why any piece was accepted, and lets a run resume after a crash.
 
@@ -365,7 +365,7 @@ Passing tests is not enough to be accepted. Quality is enforced in four places:
 ## 11. Architecture
 
 - **Server** (Go): the state machine, queue, leases, limits and test runs. It is the only thing that can change a piece's state.
-- **Postgres**: all state, plus specs, plans, tests, descriptions and verdicts.
+- **SQLite**: all state, plus specs, plans, tests, descriptions and verdicts, in one file in the server's data folder. Only `internal/store` reads or writes it. One transaction writes at a time; reads go on beside it.
 - **Git**: code snapshots, as commits in the server's own clone.
 - **File store**: snapshots of other work, agent output and saved sources, kept out of the main database so that heavy output cannot slow it.
 - **Workers** (the same Go program in worker mode): run on any machine Tyler controls. A worker claims a job, starts an agent in a container, gives it its tools, sends heartbeats, and passes its tool calls to the server.
@@ -389,7 +389,7 @@ Claude Code, agy, Codex, and OpenRouter through an existing open-source agent su
 
 ### Deployment
 
-The same program runs locally or in Kubernetes, set up by environment variables. One server is active at a time, and all its state is in Postgres, so a restart resumes the run. Workers connect out to the server, so a machine at home can work for a server in a cluster. Subscription logins stay on the machines that hold them. Details are in R9.
+The same program runs as the server or as a worker, set up by environment variables, with no configuration files. One server is active at a time: a lock on its data folder refuses a second one. All its state is in that folder, so a restart resumes the run. Workers connect out to the server, so other machines can work for it. Subscription logins stay on the machines that hold them. Details are in R9.
 
 ## 12. Limits
 
@@ -409,7 +409,7 @@ The main screen is about the whole swarm, not one piece: a desk for each role wi
 
 ### TUI over SSH
 
-`ssh` to the server opens the TUI directly, with nothing to install. Keys only, and only post-quantum hybrids, with no fallback; this needs OpenSSH 10.6 or newer on the connecting machine. A session gets the TUI or one of Balto's own commands: no shell, file transfer or port forwarding. Keys come from environment variables, so it works in Kubernetes. Details are in R7.
+`ssh` to the server opens the TUI directly, with nothing to install. Keys only, and only post-quantum hybrids, with no fallback; this needs OpenSSH 10.6 or newer on the connecting machine. A session gets the TUI or one of Balto's own commands: no shell, file transfer or port forwarding. Keys come from environment variables. Details are in R7.
 
 ### Web view (public, read-only)
 
@@ -458,7 +458,7 @@ Every state transition is tested with scripted fake agents, at no model cost. Th
 2. **Real agents**: Claude Code, agy, Codex and OpenRouter, including a real planner, and an analyst that can read a codebase Balto did not build. Adds the code profile, build environments and the merge queue. First on single pieces, then small trees. The local TUI was built first, so that Balto can be watched and given work: the main screen, a desk, a piece, and planning.
 3. **The rest of the TUI**: the tree, health, and access over SSH.
 4. **Web view**: the public site.
-5. **Scale**: Kubernetes and several machines.
+5. **Several machines of workers**: workers on other machines, over encrypted connections, all for the one server.
 6. **More profiles**: research and writing. The state machine supports them from stage 1.
 
 ## 17. Not included

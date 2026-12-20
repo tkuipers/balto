@@ -10,12 +10,12 @@ import (
 	"testing"
 	"time"
 
-	"balto/internal/pgtest"
+	"balto/internal/testkit"
 )
 
 var ctx = context.Background()
 
-// Any small image with a shell will do, and the other tests need this one anyway.
+// Any image with bash and perl will do, and this one is small and common.
 const image = "postgres:18"
 
 func folder(t *testing.T) *Folder {
@@ -55,7 +55,7 @@ func sh(t *testing.T, c *Container, script string) Result {
 }
 
 func TestSealed(t *testing.T) {
-	pgtest.NeedsDocker(t)
+	testkit.NeedsDocker(t)
 	t.Parallel()
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "mine"), []byte("hello"), 0o644)
@@ -88,7 +88,7 @@ func TestSealed(t *testing.T) {
 }
 
 func TestStopsWhatNeverEnds(t *testing.T) {
-	pgtest.NeedsDocker(t)
+	testkit.NeedsDocker(t)
 	t.Parallel()
 	c := start(t, Spec{})
 	id := c.id
@@ -103,7 +103,7 @@ func TestStopsWhatNeverEnds(t *testing.T) {
 }
 
 func TestLongOutput(t *testing.T) {
-	pgtest.NeedsDocker(t)
+	testkit.NeedsDocker(t)
 	t.Parallel()
 	c := start(t, Spec{})
 	r, err := c.Exec(ctx, time.Minute, 1000, "sh", "-c", "echo first; seq 100000; echo last")
@@ -121,7 +121,7 @@ while ($c = $s->accept) { print $c "$ENV{ANSWER}\n"; close $c }`
 
 // A service can be reached by name, and still nothing beyond it. One job cannot reach another's.
 func TestServices(t *testing.T) {
-	pgtest.NeedsDocker(t)
+	testkit.NeedsDocker(t)
 	t.Parallel()
 	// A real database would take seconds to set itself up; anything that listens will do.
 	db := Service{Name: "db", Image: image, Env: map[string]string{"ANSWER": "42"},
@@ -145,7 +145,7 @@ func TestServices(t *testing.T) {
 }
 
 func TestClean(t *testing.T) {
-	pgtest.NeedsDocker(t)
+	testkit.NeedsDocker(t)
 	t.Parallel()
 	owner := "box-test-clean-" + filepath.Base(t.TempDir())
 	mine := start(t, Spec{Owner: owner, Services: []Service{{Name: "db", Image: image, Args: []string{"sleep", "infinity"}}}})

@@ -7,14 +7,14 @@ import (
 	"time"
 
 	m "balto/internal/machine"
-	"balto/internal/pgtest"
+	"balto/internal/testkit"
 )
 
 // A test run that was cancelled, or taken over because it took too long, must change nothing when it ends.
 func TestLateTestRuns(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	db, _ := pgtest.DB(t)
+	db := testkit.DB(t)
 	clock := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 	s := New(db, Config{Now: func() time.Time { return clock }})
 	ok := func(err error) {

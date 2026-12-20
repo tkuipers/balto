@@ -82,7 +82,7 @@ func up(ctx context.Context, out io.Writer) (project, note string, err error) {
 	}
 	st, ok := reachable(ctx)
 	if !ok {
-		fmt.Fprintln(out, "Starting Balto. The first time, this fetches a database and takes a minute.")
+		fmt.Fprintln(out, "Starting Balto.")
 		if err := background("serve", nil, "serve", "--listen", listenAddr()); err != nil {
 			return "", "", err
 		}

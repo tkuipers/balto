@@ -1,6 +1,6 @@
 # SQLite and a real data layer
 
-Status: proposed 2026-12-18. Not started.
+Status: built 2026-12-19, on a branch, not merged. What was measured, and what turned out other than planned, is at the end.
 
 ## What you get
 
@@ -60,3 +60,34 @@ The rest is for whoever builds it. Read design.md sections 5, 6 and 14, and the 
 ## Done when
 
 Every test passes on SQLite, pgx is gone from `go.mod`, no package but `internal/store` contains SQL, and `balto` in a new folder starts with nothing but Docker for the sandboxes.
+
+---
+
+## What was measured
+
+All on this machine, with `GOMAXPROCS=8` (half the cores), the build cache warm.
+
+| | Before (Postgres) | After (SQLite) |
+|---|---|---|
+| `go test -count=1 ./...`, three runs on 2026-12-18 | 19.2 s, 18.7 s, 18.8 s | 16.4 s, 13.9 s, 14.8 s (before the last changes) |
+| The same, side by side on 2026-12-19 | 16.1 s, 15.8 s | 11.1 s, 12.4 s, 12.2 s |
+| `internal/server` alone | 17.7 s | 7.5 s |
+| `go test -race -count=1 -p 4 ./...` | not measured | 81 s |
+| `BALTO_THOROUGH=1 go test -count=1 -p 2 ./...` | not measured | 234 s |
+| 240 random runs | 110 s | 126 s |
+| 480 random runs | 431 s | 301 s to 444 s, as the machine was busy or not |
+| 2000 random runs | not measured | 2197 s |
+
+What is left of `go test ./...` is mostly the tests that need Docker: `box`, `claude`, `code` and `cmd/balto` take 7 to 10 s each.
+
+## What turned out other than planned
+
+- **The driver prepares every statement again each time it runs it.** It keeps no prepared statements, so GORM's cache of them does nothing, and parsing SQL is much of the work. It also takes a global lock for every allocation and every SQLite mutex, so tests in parallel wait for each other. That is why the random runs are no quicker: they are as slow as before at 240, and quicker at 480.
+- **2000 random runs do not fit in `go test`'s default ten minutes**, before or after. They need `-timeout`, as the 10,000 do in the README. Each lane uses one database for all its runs, and every step costs more as it fills.
+- **A database in memory makes readers wait for a writer**, and a writer for readers. So every database in memory has one connection, which reads and writes in turn, shared by every `DB` that opens it by name. A file in WAL mode reads beside a writer, as planned. A second connection to the database in memory is kept open, since `database/sql` drops a connection whose transaction's context ends, and the database would go with the last one.
+- **SQLite names a check in its error, but not a unique index or a foreign key.** `store.IsConflict` recognises a unique rule from the message.
+- **A rule cannot be dropped for a test**, as `alter table ... drop constraint` did on Postgres. `store.Unchecked` turns the checks off for one change instead.
+- **Postgres reformatted the JSON it stored.** Two tests compared the stored text, and now compare what it says.
+- `engine.Lock` lost its `whole` argument, since there is nothing left to lock. Read-only work (the screen, status, a piece, needs) runs in `Read`, so those no longer fire the crash tests' hooks; only writing transactions do.
+- `pgtest.NeedsDocker` and `pgtest.Thorough` are in `internal/testkit`, with `testkit.DB`.
+- `TestGoingWrong` in `internal/bench` fails before and after this change, three times out of three, a little differently each time.

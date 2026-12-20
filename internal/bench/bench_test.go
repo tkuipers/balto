@@ -23,10 +23,10 @@ import (
 	"balto/internal/engine"
 	"balto/internal/kind"
 	m "balto/internal/machine"
-	"balto/internal/pgtest"
 	"balto/internal/repo"
 	"balto/internal/server"
 	"balto/internal/store"
+	"balto/internal/testkit"
 	"balto/internal/worker"
 )
 
@@ -35,7 +35,7 @@ type object = map[string]any
 // thorough skips a test that starts many containers, unless the slow tests were
 // asked for. One of them takes a minute or more, and they slow each other down.
 func thorough(t *testing.T) {
-	if !pgtest.Thorough() {
+	if !testkit.Thorough() {
 		t.Skip("slow; set BALTO_THOROUGH to run it")
 	}
 }
@@ -141,7 +141,7 @@ type practice struct {
 }
 
 func newPractice(t *testing.T, l lang) *practice {
-	pgtest.NeedsDocker(t)
+	testkit.NeedsDocker(t)
 	p := &practice{t, t.TempDir(), l}
 	for name, body := range l.files {
 		p.write(name, body)
@@ -357,8 +357,8 @@ func open(t *testing.T, l lang, do func(c *caller, j server.Job) bool) *shop {
 func openCrashing(t *testing.T, l lang, do func(c *caller, j server.Job) bool, hook func(stage, name string) error) *shop {
 	ctx := context.Background()
 	p := newPractice(t, l)
-	first, url := pgtest.DB(t)
-	first.Close()
+	// The first stays open, so that the database in memory outlives every server.
+	url := testkit.DB(t).Path()
 	owner := "bench-test-" + strings.ToLower(filepath.Base(p.dir)) + strings.ReplaceAll(t.Name(), "/", "-")
 	must := func(err error) {
 		t.Helper()
@@ -370,7 +370,7 @@ func openCrashing(t *testing.T, l lang, do func(c *caller, j server.Job) bool, h
 	repoDir, testDir := filepath.Join(t.TempDir(), "repos"), filepath.Join(t.TempDir(), "testing")
 	again := make(chan struct{}, 1)
 	begin := func() (stop func()) {
-		db, err := store.Open(ctx, url)
+		db, err := store.Open(url)
 		must(err)
 		for err = db.BecomeServer(ctx); errors.Is(err, store.ErrAnotherServer); err = db.BecomeServer(ctx) {
 			time.Sleep(time.Millisecond)

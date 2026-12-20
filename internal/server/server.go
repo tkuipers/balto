@@ -14,8 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"balto/internal/engine"
 	"balto/internal/kind"
 	m "balto/internal/machine"
@@ -89,7 +87,7 @@ func (s *Server) kind(name string) (kind.Kind, error) {
 	return nil, fmt.Errorf("the server cannot test %q work yet", name)
 }
 
-// now is cut to what Postgres can store, so that times read back compare equal.
+// now is cut to microseconds, in UTC, so that times read back compare equal.
 func (s *Server) now() time.Time { return s.cfg.Now().UTC().Truncate(time.Microsecond) }
 
 // Error is a refusal that the caller can act on.
@@ -160,24 +158,22 @@ func (s *Server) Connect(ctx context.Context, workerToken string, protocol int, 
 	}
 	session = rand.Text()
 	var old []int64
-	err = s.db.Tx(ctx, "connect", func(tx pgx.Tx) error {
-		var id int64
-		err := tx.QueryRow(ctx, `update workers set session = $2, last_seen = $3, free = 0, paused = '', paused_until = null where token_hash = $1 and not revoked returning id`,
-			hash(workerToken), session, s.now()).Scan(&id)
-		if errors.Is(err, pgx.ErrNoRows) {
+	err = s.db.Write(ctx, "connect", func(tx *store.Tx) error {
+		id, err := store.StartSession(tx, hash(workerToken), session, s.now())
+		if errors.Is(err, store.ErrNotFound) {
 			return refuse(CodeUnauthorized, "unknown worker token")
 		} else if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, "delete from worker_models where worker_id = $1", id); err != nil {
+		if _, err := store.Delete[store.WorkerModel](tx, store.Where{"worker_id": id}); err != nil {
 			return err
 		}
 		for i, x := range models {
-			if _, err := tx.Exec(ctx, "insert into worker_models values ($1, $2, $3, $4, $5)", id, i, x.Name, x.Family, x.Strength); err != nil {
+			if err := store.Add(tx, &store.WorkerModel{WorkerID: id, Position: i, Name: x.Name, Family: x.Family, Strength: string(x.Strength)}); err != nil {
 				return err
 			}
 		}
-		if _, err := tx.Exec(ctx, "delete from worker_can where worker_id = $1", id); err != nil {
+		if _, err := store.Delete[store.WorkerCan](tx, store.Where{"worker_id": id}); err != nil {
 			return err
 		}
 		for _, c := range can {
@@ -185,12 +181,12 @@ func (s *Server) Connect(ctx context.Context, workerToken string, protocol int, 
 				c.Duties = []m.Duty{""}
 			}
 			for _, d := range c.Duties {
-				if _, err := tx.Exec(ctx, "insert into worker_can values ($1, $2, $3)", id, c.Kind, d); err != nil {
+				if err := store.Add(tx, &store.WorkerCan{WorkerID: id, Kind: c.Kind, Duty: string(d)}); err != nil {
 					return err
 				}
 			}
 		}
-		old, err = ids(ctx, tx, "select id from attempts where worker_id = $1 and ended_at is null order by id", id)
+		old, err = store.LiveAttempts(tx, id)
 		return err
 	})
 	if err != nil {
@@ -204,88 +200,31 @@ func (s *Server) Connect(ctx context.Context, workerToken string, protocol int, 
 	return session, nil
 }
 
-func ids(ctx context.Context, tx pgx.Tx, sql string, args ...any) ([]int64, error) {
-	rows, err := tx.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, pgx.RowTo[int64])
-}
-
 // seen checks a worker's session and records that it is alive.
-func (s *Server) seen(ctx context.Context, tx pgx.Tx, session string, free int) (int64, error) {
-	var id int64
-	err := tx.QueryRow(ctx, "update workers set last_seen = $2, free = $3 where session = $1 and $1 <> '' and not revoked returning id",
-		session, s.now(), free).Scan(&id)
-	if errors.Is(err, pgx.ErrNoRows) {
+func (s *Server) seen(tx *store.Tx, session string, free int) (int64, error) {
+	id, err := store.Seen(tx, session, s.now(), free)
+	if errors.Is(err, store.ErrNotFound) {
 		return 0, refuse(CodeReplaced, "this worker was revoked, or connected again from somewhere else")
 	}
 	return id, err
 }
 
-type candidate struct {
-	Job, Piece, Run         int64
-	Duty                    m.Duty
-	Slot                    int
-	ReadyAt                 time.Time
-	Avoid                   string
-	ImplFailed              int
-	Worked                  []string
-	MakerModel, MakerFamily string
-	Builder                 string
-	Project                 int64
-	Kind                    string
-	Base                    string
-	Room                    *int   // how many more agents the project's budget allows
-	Trusted, Seen           string // the project's newest trusted commit, and the newest one seen
-}
-
-// Claim gives a worker up to free jobs. It never waits for a lock, so it cannot
-// deadlock; whatever another transaction holds is left for the next call.
+// Claim gives a worker up to free jobs. Only one transaction writes at a time,
+// so what it reads cannot be taken by anyone else before it commits.
 func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, error) {
 	var got []Job
-	err := s.db.Tx(ctx, "claim", func(tx pgx.Tx) error {
+	err := s.db.Write(ctx, "claim", func(tx *store.Tx) error {
 		got = nil
-		worker, err := s.seen(ctx, tx, session, free)
+		worker, err := s.seen(tx, session, free)
 		if err != nil || free <= 0 {
 			return err
 		}
 		now := s.now()
-		offers, err := s.offers(ctx, tx, worker, now)
+		offers, err := s.offers(tx, worker, now)
 		if err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, `
-			select j.id, j.piece_id, p.run_id, j.duty, j.slot, j.ready_at, j.avoid, coalesce((p.failed->>'impl')::int, 0),
-				coalesce((select array_agg(distinct a.family) from attempts a where a.piece_id = p.id
-					and (a.outcome is null or a.outcome in ('done', 'failed', 'cancelled'))), '{}'),
-				coalesce(maker.model, ''), coalesce(maker.family, ''),
-				coalesce((select model from attempts where piece_id = p.id and duty = 'build' and outcome = 'done' order by id desc limit 1), ''), w.id, w.kind, p.base, project_room(w.id), w.trusted, w.seen
-			from jobs j
-			join pieces p on p.id = j.piece_id
-			join runs r on r.id = p.run_id
-				and (r.max_attempts is null or p.kind = 'plan' or r.max_attempts > (select count(*) from attempts a join pieces g on g.id = a.piece_id where g.run_id = r.id and g.kind <> 'plan'))
-				and (r.status = 'active' or (p.kind = 'plan' and r.status <> 'cancelled') or (p.kind = 'setup' and r.status = 'planning'))
-			join projects w on w.id = r.project_id
-			left join attempts maker on maker.id = case j.duty
-				when 'check_spec' then (select max(id) from attempts where piece_id = p.id and duty = 'plan' and outcome = 'done')
-				when 'check_changes' then (select attempt_id from change_lists where id = p.changes_id)
-				when 'check_tests' then case j.slot when 0 then p.tests_attempt else p.audit_attempt end
-				when 'ruling' then p.tests_attempt
-				when 'plan_review' then (select attempt_id from plans where id = p.plan_id)
-				when 'audit' then (select attempt_id from results where id = p.result_id)
-				when 'judge' then (select attempt_id from results where id = p.result_id)
-				when 'check_description' then (select attempt_id from descriptions where id = p.description_id) end
-			where j.status = 'ready' and j.ready_at <= $1 and coalesce(project_room(w.id), 1) > 0
-				and (j.duty = 'vet' or `+checked+`) -- nothing else is offered until the code is checked
-				and exists (select from worker_can c where c.worker_id = $2 and c.kind = w.kind and c.duty in ('', j.duty))
-			order by p.kind = 'plan' desc, -- the user is waiting
-				j.duty in ('plan_review', 'check_tests', 'ruling', 'audit', 'judge', 'check_description') desc, j.ready_at, j.id
-			limit 100`, now, worker)
-		if err != nil {
-			return err
-		}
-		waiting, err := pgx.CollectRows(rows, pgx.RowToStructByPos[candidate])
+		waiting, err := store.Candidates(tx, worker, now)
 		if err != nil {
 			return err
 		}
@@ -297,7 +236,7 @@ func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, er
 			if c.Room != nil && given[c.Project] >= *c.Room {
 				continue
 			}
-			need := m.Need{Duty: c.Duty, ImplFailed: c.ImplFailed, Worked: c.Worked, Avoid: c.Avoid, Builder: c.Builder,
+			need := m.Need{Duty: m.Duty(c.Duty), ImplFailed: c.ImplFailed, Worked: c.Worked, Avoid: c.Avoid, Builder: c.Builder,
 				Maker: m.Model{Name: c.MakerModel, Family: c.MakerFamily}}
 			model, level, ok := m.Choose(need, offers[worker].models)
 			if !ok {
@@ -306,7 +245,7 @@ func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, er
 			if level > 1 && now.Sub(c.ReadyAt) < s.cfg.Defer && betterElsewhere(need, level, worker, c.Kind, offers) {
 				continue
 			}
-			job, err := s.assign(ctx, tx, c, worker, model, level, now)
+			job, err := s.assign(tx, c, worker, model, level, now)
 			if err != nil {
 				return err
 			}
@@ -315,8 +254,7 @@ func (s *Server) Claim(ctx context.Context, session string, free int) ([]Job, er
 				given[c.Project]++
 			}
 		}
-		_, err = tx.Exec(ctx, "update workers set free = $2 where id = $1", worker, free-len(got))
-		return err
+		return store.Set[store.Worker](tx, worker, store.Fields{"free": free - len(got)})
 	})
 	return got, err
 }
@@ -328,22 +266,17 @@ type offer struct {
 }
 
 // offers lists what this worker offers, and every other one that would take work now.
-func (s *Server) offers(ctx context.Context, tx pgx.Tx, worker int64, now time.Time) (map[int64]offer, error) {
-	rows, err := tx.Query(ctx, `select w.id, (select array_agg(kind || '/' || duty) from worker_can where worker_id = w.id), o.name, o.family, o.strength from workers w join worker_models o on o.worker_id = w.id
-		where w.id = $1 or (not w.revoked and w.session <> '' and w.free > 0 and w.paused = '' and w.last_seen > $2) order by w.id, o.position`,
-		worker, now.Add(-s.cfg.Silence))
+func (s *Server) offers(tx *store.Tx, worker int64, now time.Time) (map[int64]offer, error) {
+	rows, err := store.Offers(tx, worker, now.Add(-s.cfg.Silence))
 	if err != nil {
 		return nil, err
 	}
 	all := map[int64]offer{}
-	var id int64
-	var can []string
-	var x m.Model
-	_, err = pgx.ForEachRow(rows, []any{&id, &can, &x.Name, &x.Family, &x.Strength}, func() error {
-		all[id] = offer{append(all[id].models, x), slices.Clone(can)}
-		return nil
-	})
-	return all, err
+	for _, o := range rows {
+		x := m.Model{Name: o.Name, Family: o.Family, Strength: m.Strength(o.Strength)}
+		all[o.Worker] = offer{append(all[o.Worker].models, x), slices.Clone(o.Can)}
+	}
+	return all, nil
 }
 
 func betterElsewhere(n m.Need, level int, worker int64, kind string, offers map[int64]offer) bool {
@@ -358,50 +291,38 @@ func betterElsewhere(n m.Need, level int, worker int64, kind string, offers map[
 	return false
 }
 
-func (s *Server) assign(ctx context.Context, tx pgx.Tx, c candidate, worker int64, model m.Model, level int, now time.Time) (*Job, error) {
-	// Both rows are read again under a lock, since the list was read without one.
-	var ok bool
-	err := tx.QueryRow(ctx, `select status = 'active' or (status <> 'cancelled' and (select kind = 'plan' from pieces where id = $2))
-			or (status = 'planning' and (select kind = 'setup' from pieces where id = $2))
-		from runs where id = $1 for share skip locked`, c.Run, c.Piece).Scan(&ok)
-	if err == nil && ok {
-		err = tx.QueryRow(ctx, "select status = 'ready' from jobs where id = $1 for no key update skip locked", c.Job).Scan(&ok)
-	}
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !ok) {
-		return nil, nil
-	} else if err != nil {
-		return nil, err
-	}
+func (s *Server) assign(tx *store.Tx, c store.Candidate, worker int64, model m.Model, level int, now time.Time) (*Job, error) {
 	token, h := newToken()
-	job := &Job{Token: token, Piece: c.Piece, Duty: c.Duty, Model: model.Name, LimitSeconds: int(s.cfg.JobLimit.Seconds()), Kind: c.Kind}
+	job := &Job{Token: token, Piece: c.Piece, Duty: m.Duty(c.Duty), Model: model.Name, LimitSeconds: int(s.cfg.JobLimit.Seconds()), Kind: c.Kind}
 	if s.cfg.Repos != nil && c.Kind != "toy" {
 		// A check of the code reads the newest commit. A plan starts from the newest
 		// trusted one, and the rest of the work from the plan's.
 		switch job.Base = c.Base; {
 		case s.cfg.Repos.Head(c.Project) == "":
 			return nil, nil // not fetched yet since the server started
-		case c.Duty == m.Vet:
+		case job.Duty == m.Vet:
 			job.Base = c.Seen
-		case job.Base == "" || c.Duty == m.Design || c.Duty == m.Setup || slices.Contains(m.PlanDuties, c.Duty):
+		case job.Base == "" || job.Duty == m.Design || job.Duty == m.Setup || slices.Contains(m.PlanDuties, job.Duty):
 			job.Base = c.Trusted
 		}
 		if job.Base == "" {
 			return nil, nil
 		}
 	}
-	if c.Duty == m.Judge {
+	if job.Duty == m.Judge {
 		job.Requirement = m.JudgeRequirement(c.Slot)
 	}
-	if err := tx.QueryRow(ctx, `select 1 + count(*) from attempts a join jobs j on j.id = a.job_id
-		where j.piece_id = $1 and j.duty = $2 and j.slot = $3`, c.Piece, c.Duty, c.Slot).Scan(&job.Try); err != nil {
+	var err error
+	if job.Try, err = store.Tries(tx, c.Piece, c.Duty, c.Slot); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, "update jobs set status = 'leased' where id = $1", c.Job); err != nil {
+	if ok, err := store.Lease(tx, c.Job); err != nil || !ok {
 		return nil, err
 	}
-	err = tx.QueryRow(ctx, `insert into attempts (job_id, piece_id, duty, worker_id, model, family, strength, independence, token_hash, started_at, deadline, base)
-		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) returning id`,
-		c.Job, c.Piece, c.Duty, worker, model.Name, model.Family, model.Strength, level, h, now, now.Add(s.cfg.JobLimit), job.Base).Scan(&job.Attempt)
+	a := store.Attempt{JobID: c.Job, PieceID: c.Piece, Duty: c.Duty, WorkerID: worker, Model: model.Name, Family: model.Family,
+		Strength: string(model.Strength), Independence: level, TokenHash: h, StartedAt: now, Deadline: now.Add(s.cfg.JobLimit), Base: job.Base}
+	err = store.Add(tx, &a)
+	job.Attempt = a.ID
 	return job, err
 }
 
@@ -411,21 +332,27 @@ func (s *Server) Heartbeat(ctx context.Context, session string, running []int64,
 	if running == nil {
 		running = []int64{}
 	}
-	err = s.db.Tx(ctx, "heartbeat", func(tx pgx.Tx) error {
-		worker, err := s.seen(ctx, tx, session, free)
+	err = s.db.Write(ctx, "heartbeat", func(tx *store.Tx) error {
+		worker, err := s.seen(tx, session, free)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `update attempts set listed = true where worker_id = $1 and ended_at is null and not listed and id = any($2)`,
-			worker, running); err != nil {
+		if _, err := store.SetWhere[store.Attempt](tx, store.Where{"worker_id": worker, "ended_at": nil, "listed": false, "id": running},
+			store.Fields{"listed": true}); err != nil {
 			return err
 		}
-		if missing, err = ids(ctx, tx, `select id from attempts where worker_id = $1 and ended_at is null and listed and id <> all($2) order by id`,
-			worker, running); err != nil {
+		listed, err := store.Listed(tx, worker)
+		if err != nil {
 			return err
+		}
+		missing = nil
+		for _, a := range listed {
+			if !slices.Contains(running, a) {
+				missing = append(missing, a)
+			}
 		}
 		// One that has handed in its work ends by itself, and then says what it cost.
-		live, err := ids(ctx, tx, "select id from attempts where worker_id = $1 and (ended_at is null or outcome = 'done')", worker)
+		live, err := store.Unfinished(tx, worker, running)
 		if err != nil {
 			return err
 		}
@@ -453,29 +380,33 @@ type attempt struct {
 	Outcome                *string
 }
 
-func loadAttempt(ctx context.Context, tx pgx.Tx, where string, arg any) (*attempt, error) {
-	a := &attempt{}
-	err := tx.QueryRow(ctx, `select a.id, a.job_id, a.piece_id, a.worker_id, j.duty, j.slot, a.model, a.independence, a.blind_locked, a.outcome
-		from attempts a join jobs j on j.id = a.job_id where a.`+where+` = $1`, arg).
-		Scan(&a.ID, &a.Job, &a.Piece, &a.Worker, &a.Key.Duty, &a.Key.Slot, &a.Model, &a.Independence, &a.BlindLocked, &a.Outcome)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, refuse(CodeRevoked, "this job token is not valid")
+// loadAttempt reads an attempt by its id, or by its token's hash.
+func loadAttempt(tx *store.Tx, id int64, token []byte) (*attempt, error) {
+	var r *store.AttemptJob
+	var err error
+	if token != nil {
+		r, err = store.AttemptByToken(tx, token)
+	} else {
+		r, err = store.AttemptByID(tx, id)
 	}
-	return a, err
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, refuse(CodeRevoked, "this job token is not valid")
+	} else if err != nil {
+		return nil, err
+	}
+	return &attempt{ID: r.ID, Job: r.Job, Piece: r.Piece, Worker: r.Worker, Key: m.JobKey{Duty: m.Duty(r.Duty), Slot: r.Slot},
+		Model: r.Model, Independence: r.Independence, BlindLocked: r.BlindLocked, Outcome: r.Outcome}, nil
 }
 
-// endAttempt locks a live attempt's piece and lets fn end it. It does nothing if the attempt has already ended.
-func (s *Server) endAttempt(ctx context.Context, id int64, name string, fn func(pgx.Tx, *engine.Piece, *attempt) error) error {
-	return s.db.Tx(ctx, name, func(tx pgx.Tx) error {
-		a, err := loadAttempt(ctx, tx, "id", id)
-		if err != nil {
+// endAttempt reads a live attempt's piece and lets fn end it. It does nothing if the attempt has already ended.
+func (s *Server) endAttempt(ctx context.Context, id int64, name string, fn func(*store.Tx, *engine.Piece, *attempt) error) error {
+	return s.db.Write(ctx, name, func(tx *store.Tx) error {
+		a, err := loadAttempt(tx, id, nil)
+		if err != nil || a.Outcome != nil {
 			return err
 		}
-		p, err := engine.Lock(ctx, tx, a.Piece, false)
+		p, err := engine.Lock(tx, a.Piece)
 		if err != nil {
-			return err
-		}
-		if a, err = loadAttempt(ctx, tx, "id", id); err != nil || a.Outcome != nil {
 			return err
 		}
 		return fn(tx, p, a)
@@ -483,24 +414,24 @@ func (s *Server) endAttempt(ctx context.Context, id int64, name string, fn func(
 }
 
 func (s *Server) lose(ctx context.Context, id int64, reason string) error {
-	return s.endAttempt(ctx, id, "lose", func(tx pgx.Tx, p *engine.Piece, a *attempt) error {
-		return engine.Apply(ctx, tx, p, engine.Change{Event: m.Event{Kind: m.JobLost, Job: a.Key}, Attempt: a.ID, Outcome: "lost", Reason: reason}, s.now())
+	return s.endAttempt(ctx, id, "lose", func(tx *store.Tx, p *engine.Piece, a *attempt) error {
+		return engine.Apply(tx, p, engine.Change{Event: m.Event{Kind: m.JobLost, Job: a.Key}, Attempt: a.ID, Outcome: "lost", Reason: reason}, s.now())
 	})
 }
 
 func (s *Server) fail(ctx context.Context, id int64, reason string) error {
-	return s.endAttempt(ctx, id, "fail", func(tx pgx.Tx, p *engine.Piece, a *attempt) error {
-		return engine.Apply(ctx, tx, p, engine.Change{Event: m.Event{Kind: m.JobFailed, Job: a.Key}, Attempt: a.ID, Outcome: "failed", Reason: reason}, s.now())
+	return s.endAttempt(ctx, id, "fail", func(tx *store.Tx, p *engine.Piece, a *attempt) error {
+		return engine.Apply(tx, p, engine.Change{Event: m.Event{Kind: m.JobFailed, Job: a.Key}, Attempt: a.ID, Outcome: "failed", Reason: reason}, s.now())
 	})
 }
 
 func (s *Server) release(ctx context.Context, id int64, outcome, reason string) error {
-	return s.endAttempt(ctx, id, "release", func(tx pgx.Tx, p *engine.Piece, a *attempt) error {
+	return s.endAttempt(ctx, id, "release", func(tx *store.Tx, p *engine.Piece, a *attempt) error {
 		avoid := ""
 		if outcome == "outage" {
 			avoid = a.Model
 		}
-		return engine.Release(ctx, tx, p, a.Key, outcome, reason, avoid, outcome == "outage", s.now())
+		return engine.Release(tx, p, a.Key, outcome, reason, avoid, outcome == "outage", s.now())
 	})
 }
 
@@ -534,13 +465,12 @@ type EndedRequest struct {
 func (s *Server) Ended(ctx context.Context, q EndedRequest) error {
 	var a *attempt
 	why, detail := q.Why, q.Detail
-	err := s.db.Tx(ctx, "ended", func(tx pgx.Tx) (err error) {
-		if a, err = s.authorize(ctx, tx, q.Session, q.Token); err != nil {
+	err := s.db.Write(ctx, "ended", func(tx *store.Tx) (err error) {
+		if a, err = s.authorize(tx, q.Session, q.Token); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `update attempts set cost_usd = $2, input_tokens = $3, cached_tokens = $4, output_tokens = $5, turns = $6, doing = '' where id = $1`,
-			a.ID, q.Used.CostUSD, q.Used.InputTokens, q.Used.CachedTokens, q.Used.OutputTokens, q.Used.Turns)
-		return err
+		return store.Set[store.Attempt](tx, a.ID, store.Fields{"cost_usd": q.Used.CostUSD, "input_tokens": q.Used.InputTokens,
+			"cached_tokens": q.Used.CachedTokens, "output_tokens": q.Used.OutputTokens, "turns": q.Used.Turns, "doing": ""})
 	})
 	if err != nil || a.Outcome != nil {
 		return err
@@ -572,13 +502,14 @@ func (s *Server) Report(ctx context.Context, session string, st WorkerState) err
 	if st.Usage == nil {
 		st.Usage = map[string]float64{}
 	}
-	return s.db.Tx(ctx, "report", func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, "update workers set paused = $2, paused_until = $3, usage = $4 where session = $1 and $1 <> '' and not revoked",
-			session, st.Paused, st.Until, st.Usage)
-		if err == nil && tag.RowsAffected() == 0 {
+	return s.db.Write(ctx, "report", func(tx *store.Tx) error {
+		w, err := store.SessionWorker(tx, session)
+		if errors.Is(err, store.ErrNotFound) {
 			return refuse(CodeReplaced, "this worker was revoked, or connected again from somewhere else")
+		} else if err != nil {
+			return err
 		}
-		return err
+		return store.Set[store.Worker](tx, w.ID, store.Fields{"paused": st.Paused, "paused_until": st.Until, "usage": store.Map[float64](st.Usage)})
 	})
 }
 
@@ -592,20 +523,20 @@ func (s *Server) Doing(ctx context.Context, session, token, kind, text string) e
 	if r := []rune(text); len(r) > limit {
 		text = string(r[:limit]) + "..."
 	}
-	return s.db.Tx(ctx, "doing", func(tx pgx.Tx) error {
-		a, err := s.authorize(ctx, tx, session, token)
+	return s.db.Write(ctx, "doing", func(tx *store.Tx) error {
+		a, err := s.authorize(tx, session, token)
 		if err != nil || a.Outcome != nil {
 			return err
 		}
 		switch kind {
 		case "":
-			if _, err = tx.Exec(ctx, "update attempts set doing = $2 where id = $1 and ended_at is null", a.ID, text); err == nil {
-				_, err = tx.Exec(ctx, "insert into steps (attempt_id, at, kind, text) values ($1, $2, 'did', $3)", a.ID, s.now(), text)
+			if _, err = store.SetWhere[store.Attempt](tx, store.Where{"id": a.ID, "ended_at": nil}, store.Fields{"doing": text}); err == nil {
+				err = store.Add(tx, &store.Step{AttemptID: a.ID, At: s.now(), Kind: "did", Text: text})
 			}
 		case "said":
-			_, err = tx.Exec(ctx, "insert into steps (attempt_id, at, kind, text) values ($1, $2, 'said', $3)", a.ID, s.now(), text)
+			err = store.Add(tx, &store.Step{AttemptID: a.ID, At: s.now(), Kind: "said", Text: text})
 		case "failed":
-			_, err = tx.Exec(ctx, "update steps set failed = true where id = (select max(id) from steps where attempt_id = $1 and kind = 'did')", a.ID)
+			err = store.MarkLastFailed(tx, a.ID)
 		default:
 			err = refuse("bad_request", "unknown kind %q", kind)
 		}
@@ -617,16 +548,16 @@ func (s *Server) Doing(ctx context.Context, session, token, kind, text string) e
 func (s *Server) Files(ctx context.Context, session, token string, w io.Writer) error {
 	var project int64
 	var base string
-	err := s.db.Tx(ctx, "files", func(tx pgx.Tx) error {
-		a, err := s.authorize(ctx, tx, session, token)
+	err := s.db.Read(ctx, func(tx *store.Tx) error {
+		a, err := s.authorize(tx, session, token)
 		if err != nil {
 			return err
 		}
 		if a.Outcome != nil {
 			return refuse(CodeRevoked, "this job is over")
 		}
-		return tx.QueryRow(ctx, "select r.project_id, a.base from attempts a join pieces p on p.id = a.piece_id join runs r on r.id = p.run_id where a.id = $1", a.ID).
-			Scan(&project, &base)
+		project, base, err = store.AttemptProject(tx, a.ID)
+		return err
 	})
 	if err != nil {
 		return err
@@ -643,17 +574,9 @@ func (s *Server) Fetch(ctx context.Context) error {
 	if s.cfg.Repos == nil {
 		return nil
 	}
-	type project struct {
-		ID          int64
-		Repo, Trunk string
-	}
-	var all []project
-	if err := s.db.Tx(ctx, "projects", func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, "select id, repo, trunk from projects where repo <> '' order by id")
-		if err != nil {
-			return err
-		}
-		all, err = pgx.CollectRows(rows, pgx.RowToStructByPos[project])
+	var all []store.Project
+	if err := s.db.Read(ctx, func(tx *store.Tx) (err error) {
+		all, err = store.ProjectsWithRepos(tx)
 		return err
 	}); err != nil {
 		return err
@@ -662,7 +585,7 @@ func (s *Server) Fetch(ctx context.Context) error {
 	for _, p := range all {
 		head, err := s.cfg.Repos.Refresh(ctx, p.ID, p.Repo, p.Trunk)
 		if err == nil {
-			err = s.db.Tx(ctx, "look", func(tx pgx.Tx) error { return s.look(ctx, tx, p.ID, head) })
+			err = s.db.Write(ctx, "look", func(tx *store.Tx) error { return s.look(ctx, tx, p.ID, head) })
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", p.Repo, err))
@@ -671,16 +594,15 @@ func (s *Server) Fetch(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-func (s *Server) authorize(ctx context.Context, tx pgx.Tx, session, token string) (*attempt, error) {
-	var worker int64
-	err := tx.QueryRow(ctx, "select id from workers where session = $1 and $1 <> '' and not revoked", session).Scan(&worker)
-	if errors.Is(err, pgx.ErrNoRows) {
+func (s *Server) authorize(tx *store.Tx, session, token string) (*attempt, error) {
+	w, err := store.SessionWorker(tx, session)
+	if errors.Is(err, store.ErrNotFound) {
 		return nil, refuse(CodeReplaced, "this worker was revoked, or connected again from somewhere else")
 	} else if err != nil {
 		return nil, err
 	}
-	a, err := loadAttempt(ctx, tx, "token_hash", hash(token))
-	if err == nil && a.Worker != worker {
+	a, err := loadAttempt(tx, 0, hash(token))
+	if err == nil && a.Worker != w.ID {
 		return nil, refuse(CodeRevoked, "this job token is not valid")
 	}
 	return a, err
@@ -691,18 +613,15 @@ func (s *Server) authorize(ctx context.Context, tx pgx.Tx, session, token string
 // counted from before this server started.
 func (s *Server) Sweep(ctx context.Context) error {
 	now := s.now()
-	since := func(col string) string { return "greatest(" + col + ", $1::timestamptz)" }
 	var silent, unlisted, late []int64
-	err := s.db.Tx(ctx, "sweep", func(tx pgx.Tx) (err error) {
-		if silent, err = ids(ctx, tx, `select a.id from attempts a join workers w on w.id = a.worker_id
-			where a.ended_at is null and `+since("w.last_seen")+` <= $2 order by a.id`, s.started, now.Add(-s.cfg.Silence)); err != nil {
+	err := s.db.Read(ctx, func(tx *store.Tx) (err error) {
+		if silent, err = store.Silent(tx, s.started, now.Add(-s.cfg.Silence)); err != nil {
 			return err
 		}
-		if unlisted, err = ids(ctx, tx, `select a.id from attempts a where a.ended_at is null and not a.listed
-			and `+since("a.started_at")+` <= $2 order by a.id`, s.started, now.Add(-s.cfg.Silence)); err != nil {
+		if unlisted, err = store.Unlisted(tx, s.started, now.Add(-s.cfg.Silence)); err != nil {
 			return err
 		}
-		late, err = ids(ctx, tx, "select id from attempts where ended_at is null and deadline <= $1 order by id", now.Add(-s.cfg.JobGrace))
+		late, err = store.Late(tx, now.Add(-s.cfg.JobGrace))
 		return err
 	})
 	if err != nil {

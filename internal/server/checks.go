@@ -2,14 +2,14 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 
-	"github.com/jackc/pgx/v5"
-
 	"balto/internal/engine"
 	m "balto/internal/machine"
+	"balto/internal/store"
 )
 
 // testsToCheck returns the tests that this job compares with the spec.
@@ -18,11 +18,7 @@ func (c *call) testsToCheck(ctx context.Context) ([]TestCase, error) {
 	if c.a.Key == m.AuditTests {
 		attempt = c.p.AuditAttempt
 	}
-	rows, err := c.tx.Query(ctx, "select id, kind, requirement, body, already_passes from tests where attempt_id = $1 and fair is null and valid is not false order by id", attempt)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[TestCase])
+	return testCases(store.TestsToCheck(c.tx, attempt))
 }
 
 // SetAside is a test that asks for something the spec does not settle.
@@ -58,7 +54,7 @@ func (c *call) submitTestCheck(ctx context.Context, args []byte) (any, error) {
 	var told []string
 	for _, t := range tests {
 		why, bad := unfair[t.ID]
-		if _, err := c.tx.Exec(ctx, "update tests set fair = $2, unfair = $3, checked_by = $4 where id = $1", t.ID, !bad, why, c.a.ID); err != nil {
+		if err := store.Set[store.Test](c.tx, t.ID, store.Fields{"fair": !bad, "unfair": why, "checked_by": c.a.ID}); err != nil {
 			return nil, err
 		}
 		if bad {
@@ -85,45 +81,45 @@ func (c *call) untested(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	rows, err := c.tx.Query(ctx, "select distinct requirement from ("+engine.ActiveTests+") t", c.p.ID)
-	if err != nil {
-		return 0, err
-	}
-	have, err := pgx.CollectRows(rows, pgx.RowTo[int])
+	have, err := store.ActiveTests(c.tx, c.p.ID)
 	covered := map[int]bool{}
-	for _, r := range have {
-		covered[r] = true
+	for _, t := range have {
+		covered[t.Requirement] = true
 	}
 	return missing(tested, covered), err
 }
 
 // endAudit decides an audit, once it is known which of its own tests are fair.
 func (c *call) endAudit(ctx context.Context, audit int64) error {
-	var v Verdict
-	if err := c.tx.QueryRow(ctx, "select passed, reason, evidence, closes from verdicts where attempt_id = $1", audit).
-		Scan(&v.Pass, &v.Reason, &v.Evidence, &v.Closes); err != nil {
-		return err
-	}
-	rows, err := c.tx.Query(ctx, `select 'requirement ' || t.requirement || ': ' || o.failure || ' (hidden test)' from tests t
-		join test_results o on o.test_id = t.id and not o.passed join test_runs r on r.id = o.run_id and r.purpose = 'audit' and r.result_id = $2
-		where t.attempt_id = $1 and t.fair and t.valid order by t.id`, audit, c.p.ResultID)
+	row, err := store.First[store.Verdict](c.tx, store.Where{"attempt_id": audit})
 	if err != nil {
 		return err
 	}
-	failed, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	v := Verdict{Pass: row.Passed, Reason: row.Reason}
+	if err := json.Unmarshal(row.Evidence, &v.Evidence); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(row.Closes, &v.Closes); err != nil {
+		return err
+	}
+	failed, err := store.AuditFailures(c.tx, audit, c.p.ResultID)
 	if err != nil {
 		return err
 	}
-	rows, err = c.tx.Query(ctx, "select body from objections where raised_by = $1 order by id", audit)
+	raised, err := store.Find[store.Objection](c.tx, store.Where{"raised_by": audit}, "id")
 	if err != nil {
 		return err
 	}
-	objections, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
+	var objections []string
+	for _, o := range raised {
+		objections = append(objections, o.Body)
+	}
+	fail := func() error {
+		_, err := store.SetWhere[store.Verdict](c.tx, store.Where{"attempt_id": audit}, store.Fields{"passed": false})
 		return err
 	}
 	if len(failed) > 0 || len(objections) > 0 {
-		if _, err := c.tx.Exec(ctx, "update verdicts set passed = false where attempt_id = $1", audit); err != nil {
+		if err := fail(); err != nil {
 			return err
 		}
 		said := slices.Concat(failed, objections)
@@ -142,8 +138,8 @@ func (c *call) endAudit(ctx context.Context, audit int64) error {
 		}
 		covered := map[int]bool{}
 		for _, e := range v.Evidence {
-			var good bool
-			if err := c.tx.QueryRow(ctx, "select exists (select from ("+engine.ActiveTests+") t where t.id = any($2))", c.p.ID, e.Tests).Scan(&good); err != nil {
+			good, err := store.AnyActive(c.tx, c.p.ID, e.Tests)
+			if err != nil {
 				return err
 			}
 			covered[e.Requirement] = covered[e.Requirement] || good
@@ -151,13 +147,13 @@ func (c *call) endAudit(ctx context.Context, audit int64) error {
 		proven = missing(tested, covered) == 0
 	}
 	if !proven {
-		if _, err := c.tx.Exec(ctx, "update verdicts set passed = false where attempt_id = $1", audit); err != nil {
+		if err := fail(); err != nil {
 			return err
 		}
 		return c.apply(ctx, m.AuditVoid, 0, "the verdict rested on tests that were set aside")
 	}
 	for _, o := range v.Closes {
-		if _, err := c.tx.Exec(ctx, "update objections set closed_by = $2, evidence = $3 where id = $1", o.Objection, audit, o.Evidence); err != nil {
+		if err := store.Set[store.Objection](c.tx, o.Objection, store.Fields{"closed_by": audit, "evidence": o.Evidence}); err != nil {
 			return err
 		}
 	}
@@ -179,9 +175,13 @@ func (c *call) submitRuling(ctx context.Context, args []byte) (any, error) {
 	if e := decode(args, &in); e != nil {
 		return nil, e
 	}
-	open, err := ids(ctx, c.tx, "select id from tests where piece_id = $1 and questioned order by id", c.p.ID)
+	questioned, err := store.Find[store.Test](c.tx, store.Where{"piece_id": c.p.ID, "questioned": true}, "id")
 	if err != nil {
 		return nil, err
+	}
+	var open []int64
+	for _, q := range questioned {
+		open = append(open, q.ID)
 	}
 	spec, err := c.s.spec(ctx, c.tx, c.p.SpecID)
 	if err != nil {
@@ -209,17 +209,12 @@ func (c *call) submitRuling(ctx context.Context, args []byte) (any, error) {
 		if e := tooLong("the reason", r.Reason, rulingWords); e != nil {
 			return nil, e
 		}
-		if _, err := c.tx.Exec(ctx, "insert into rulings values ($1, $2, $3, $4, $5)", c.a.ID, r.Test, r.Fault, r.Quote, r.Reason); err != nil {
-			return nil, err
-		}
-		if _, err := c.tx.Exec(ctx, `update tests set questioned = false, ruled = true, fair = fair and $2,
-			unfair = case when $2 then unfair else $3 end where id = $1`, r.Test, r.Fault == "impl", r.Reason); err != nil {
+		if err := store.Rule(c.tx, store.Ruling{AttemptID: c.a.ID, TestID: r.Test, Fault: r.Fault, Quote: r.Quote, Reason: r.Reason}); err != nil {
 			return nil, err
 		}
 		if r.Fault == "impl" {
-			var what string
-			if err := c.tx.QueryRow(ctx, `select 'requirement ' || t.requirement || ': ' || o.failure || ' (hidden test, ruled fair)' from tests t
-				join test_results o on o.test_id = t.id and not o.passed where t.id = $1 order by o.run_id desc limit 1`, r.Test).Scan(&what); err != nil {
+			what, err := store.LastFailure(c.tx, r.Test)
+			if err != nil {
 				return nil, err
 			}
 			blamed = append(blamed, what)
@@ -237,5 +232,5 @@ func (c *call) submitRuling(ctx context.Context, args []byte) (any, error) {
 	if len(blamed) == 0 {
 		ev.Kind, reason = m.RuledTest, "the test was wrong, not the work"
 	}
-	return none{}, engine.Apply(ctx, c.tx, c.p, engine.Change{Event: ev, Attempt: c.a.ID, Reason: reason}, c.s.now())
+	return none{}, engine.Apply(c.tx, c.p, engine.Change{Event: ev, Attempt: c.a.ID, Reason: reason}, c.s.now())
 }

@@ -5,8 +5,8 @@
 #
 # Both run as you, with your folders at the same paths as outside. They have to:
 # the containers that tests run in are started by your own Docker, which knows only
-# the real paths. The server starts its Postgres the same way, in a container called
-# balto-postgres, so it is the same Balto as with ./balto serve. Run one or the other.
+# the real paths. The server keeps its state in balto.db in your data folder, so it
+# is the same Balto as with ./balto serve. Run one or the other.
 
 name: balto
 

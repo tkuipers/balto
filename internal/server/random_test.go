@@ -14,11 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"balto/internal/engine"
 	m "balto/internal/machine"
 	"balto/internal/server"
+	"balto/internal/store"
 	"balto/internal/worker"
 )
 
@@ -186,7 +185,11 @@ func (s *sim) step() {
 			a := s.old[r.IntN(len(s.old))]
 			// Until the server notices that a worker has died, its jobs are still its own.
 			var over bool
-			s.must(s.db.Pool.QueryRow(ctx, "select ended_at is not null from attempts where id = $1", a.job.Attempt).Scan(&over), "over")
+			s.must(s.db.Read(ctx, func(tx *store.Tx) error {
+				at, err := store.Get[store.Attempt](tx, a.job.Attempt)
+				over = err == nil && at.EndedAt != nil
+				return err
+			}), "over")
 			if _, err := s.Tool(ctx, a.session, a.job.Token, fmt.Sprint("late", s.rnd.Int64()), "get_piece", nil); over && err == nil {
 				s.Fatalf("seed %d: a late call was answered", s.seed)
 			}
@@ -240,7 +243,7 @@ func (s *sim) user() {
 	}
 }
 
-// asJSON makes answers comparable, since Postgres reorders the keys it stores.
+// asJSON makes answers comparable, whatever order their keys are stored in.
 func asJSON(a server.Answer) string {
 	var v any
 	json.Unmarshal(a.Result, &v)
@@ -276,7 +279,13 @@ func (s *sim) beat() {
 // check looks for anything that must never be true, each time the piece has changed.
 func (s *sim) check() m.State {
 	var last int64
-	s.must(s.db.Pool.QueryRow(ctx, "select id from transitions where piece_id = $1 order by id desc limit 1", s.piece).Scan(&last), "last change")
+	s.must(s.db.Read(ctx, func(tx *store.Tx) error {
+		t, err := store.First[store.Transition](tx, store.Where{"piece_id": s.piece}, "id desc")
+		if err == nil {
+			last = t.ID
+		}
+		return err
+	}), "last change")
 	if last == s.seen {
 		return s.state
 	}
@@ -284,17 +293,27 @@ func (s *sim) check() m.State {
 	return s.state
 }
 
-func (s *sim) look() m.State {
-	tx, err := s.db.Pool.Begin(ctx)
-	s.must(err, "begin")
-	defer tx.Rollback(ctx)
-	p, err := engine.Lock(ctx, tx, s.piece, false)
+func (s *sim) look() (st m.State) {
+	s.must(s.db.Read(ctx, func(tx *store.Tx) error {
+		st = s.lookIn(tx)
+		return nil
+	}), "look")
+	return st
+}
+
+func (s *sim) lookIn(tx *store.Tx) m.State {
+	p, err := engine.Lock(tx, s.piece)
 	s.must(err, "lock")
 	st := p.Snap.State
 	var runs int
 	s.lookAtPlan(tx)
-	s.must(tx.QueryRow(ctx, "select count(*) from test_runs where piece_id = $1 and purpose <> 'audit' and status in ('queued', 'running')",
-		s.piece).Scan(&runs), "runs")
+	open, err := store.Find[store.TestRun](tx, store.Where{"piece_id": s.piece, "status": []string{"queued", "running"}})
+	s.must(err, "runs")
+	for _, r := range open {
+		if r.Purpose != "audit" {
+			runs++
+		}
+	}
 	want := m.Want(p.Snap)
 	if len(want) != len(p.Snap.Live) || slices.ContainsFunc(want, func(j m.JobKey) bool { return !slices.Contains(p.Snap.Live, j) }) {
 		s.Fatalf("seed %d: a %s piece has jobs %v but needs %v", s.seed, st, p.Snap.Live, want)
@@ -309,7 +328,7 @@ func (s *sim) look() m.State {
 		s.Fatalf("seed %d: piece %s, run %s", s.seed, st, p.RunStatus)
 	}
 	if st == m.Accepted {
-		problems, err := engine.AcceptProblems(ctx, tx, s.piece)
+		problems, err := engine.AcceptProblems(tx, s.piece)
 		s.must(err, "accept check")
 		if len(problems) > 0 {
 			s.Fatalf("seed %d: accepted, but %s", s.seed, strings.Join(problems, "; "))
@@ -321,14 +340,13 @@ func (s *sim) look() m.State {
 var steps, splits atomic.Int64
 
 // lookAtPlan checks the conversation, if there is one.
-func (s *sim) lookAtPlan(tx pgx.Tx) {
-	var id int64
-	err := tx.QueryRow(ctx, "select c.piece_id from conversations c join projects p on p.id = c.project_id where p.name = $1 order by 1 desc limit 1", s.name).Scan(&id)
-	if errors.Is(err, pgx.ErrNoRows) {
+func (s *sim) lookAtPlan(tx *store.Tx) {
+	c, err := store.LastConversation(tx, s.name)
+	if errors.Is(err, store.ErrNotFound) {
 		return
 	}
 	s.must(err, "conversation")
-	p, err := engine.Lock(ctx, tx, id, false)
+	p, err := engine.Lock(tx, c.PieceID)
 	s.must(err, "lock conversation")
 	want := m.Want(p.Snap)
 	if len(want) != len(p.Snap.Live) {
@@ -337,9 +355,12 @@ func (s *sim) lookAtPlan(tx pgx.Tx) {
 	if p.Snap.State != m.HandedOff {
 		return
 	}
-	var unsigned bool
-	s.must(tx.QueryRow(ctx, "select signed_at is null from specs where id = $1", p.PinnedSpec).Scan(&unsigned), "signed")
-	if unsigned {
+	if p.PinnedSpec == nil {
+		s.Fatalf("seed %d: work was handed over without a spec", s.seed)
+	}
+	spec, err := store.Get[store.Spec](tx, *p.PinnedSpec)
+	s.must(err, "signed")
+	if spec.SignedAt == nil {
 		s.Fatalf("seed %d: work was handed over without a sign-off", s.seed)
 	}
 }
@@ -355,9 +376,15 @@ func (s *sim) play() m.State {
 			s.Fatalf("seed %d: %s", s.seed, strings.Join(bad, "; "))
 		}
 		var stuck int64
-		if err := s.db.Pool.QueryRow(ctx, "select id from pieces where run_id = $1 and state = 'stuck' order by id limit 1", s.run).Scan(&stuck); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			s.must(err, "stuck")
-		}
+		s.must(s.db.Read(ctx, func(tx *store.Tx) error {
+			p, err := store.First[store.Piece](tx, store.Where{"run_id": s.run, "state": "stuck"}, "id")
+			if err == nil {
+				stuck = p.ID
+			} else if errors.Is(err, store.ErrNotFound) {
+				err = nil
+			}
+			return err
+		}), "stuck")
 		switch st := s.check(); {
 		case st == m.Accepted || st == m.Withdrawn:
 			return st
@@ -420,7 +447,10 @@ func TestRandomRuns(t *testing.T) {
 					c, _ := ended.LoadOrStore(s.play(), &atomic.Int64{})
 					c.(*atomic.Int64).Add(1)
 					var split bool
-					s.must(r.db.Pool.QueryRow(ctx, "select exists (select from pieces where run_id = $1 and kind = 'piece')", s.run).Scan(&split), "split")
+					s.must(r.db.Read(ctx, func(tx *store.Tx) (err error) {
+						split, err = store.Exists[store.Piece](tx, store.Where{"run_id": s.run, "kind": "piece"})
+						return err
+					}), "split")
 					if split {
 						splits.Add(1)
 					}

@@ -8,13 +8,20 @@ import (
 
 	m "balto/internal/machine"
 	"balto/internal/server"
+	"balto/internal/store"
 	"balto/internal/worker"
 )
 
 // trusted returns the project's newest trusted commit, and the newest one seen.
 func (c *codeRig) trusted() (trusted, seen string) {
 	c.Helper()
-	c.ok(c.db.Pool.QueryRow(ctx, "select trusted, seen from projects where name = 'p'").Scan(&trusted, &seen))
+	c.ok(c.db.Read(ctx, func(tx *store.Tx) error {
+		p, err := store.First[store.Project](tx, store.Where{"name": "p"})
+		if err == nil {
+			trusted, seen = p.Trusted, p.Seen
+		}
+		return err
+	}))
 	return
 }
 
@@ -38,7 +45,15 @@ func (c *codeRig) onlyChecks() []server.Job {
 // recipe returns the project's proved recipe, and how often a setup agent has run.
 func (c *codeRig) recipe() (recipe *int64, setups int) {
 	c.Helper()
-	c.ok(c.db.Pool.QueryRow(ctx, "select recipe_id, (select count(*) from attempts where duty = 'setup') from projects where name = 'p'").Scan(&recipe, &setups))
+	c.ok(c.db.Read(ctx, func(tx *store.Tx) error {
+		p, err := store.First[store.Project](tx, store.Where{"name": "p"})
+		if err != nil {
+			return err
+		}
+		recipe = p.RecipeID
+		setups, err = store.Count[store.Attempt](tx, store.Where{"duty": "setup"})
+		return err
+	}))
 	return
 }
 

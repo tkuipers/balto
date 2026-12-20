@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"balto/internal/pgtest"
 	"balto/internal/server"
+	"balto/internal/testkit"
 )
 
 type cli struct {
@@ -54,7 +54,7 @@ func newCLI(t *testing.T) *cli {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(sock) })
-	c.env = append(os.Environ(), "BALTO_DATABASE_URL="+pgtest.URL(t), "BALTO_SOCKET="+filepath.Join(sock, "s", "balto.sock"))
+	c.env = append(os.Environ(), "XDG_DATA_HOME="+filepath.Join(c.dir, "data"), "BALTO_SOCKET="+filepath.Join(sock, "s", "balto.sock"))
 	return c
 }
 
@@ -182,7 +182,7 @@ func TestUp(t *testing.T) {
 // killed at random moments.
 func TestCommandsSurviveKills(t *testing.T) {
 	kills := 3
-	if pgtest.Thorough() {
+	if testkit.Thorough() {
 		kills = 50
 	}
 	c := newCLI(t)
@@ -276,7 +276,7 @@ func TestPlanningSurvivesKills(t *testing.T) {
 		"models": []map[string]string{{"name": "a1", "family": "a", "strength": "cheap"}, {"name": "b1", "family": "b", "strength": "strong"}}}))
 	// The server is killed before every command, or before every third to be quick.
 	every, n := 3, 0
-	if pgtest.Thorough() {
+	if testkit.Thorough() {
 		every = 1
 	}
 	do := func(args ...string) string {

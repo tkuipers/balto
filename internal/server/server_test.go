@@ -11,13 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"balto/internal/engine"
 	m "balto/internal/machine"
-	"balto/internal/pgtest"
 	"balto/internal/server"
 	"balto/internal/store"
+	"balto/internal/testkit"
 	"balto/internal/worker"
 )
 
@@ -58,7 +56,7 @@ var parallel sync.Map
 
 func newRig(t *testing.T) *rig {
 	together(t)
-	db, _ := pgtest.DB(t)
+	db := testkit.DB(t)
 	r := &rig{T: t, db: db, clock: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)}
 	r.restart()
 	return r
@@ -212,28 +210,74 @@ func TestFinalCheck(t *testing.T) {
 	w := r.connect("w", cheapA, strongB)
 	_, piece := r.start(spec)
 	r.finish(w, piece)
-	problems := func(tx pgx.Tx) []string {
-		p, err := engine.AcceptProblems(ctx, tx, piece)
+	problems := func(tx *store.Tx) []string {
+		p, err := engine.AcceptProblems(tx, piece)
 		r.ok(err)
 		return p
 	}
 	undo := errors.New("undo")
-	for want, sql := range map[string]string{
-		"":                                "select 1",
-		"there is no current result":      "alter table pieces drop constraint accepted_has_result; update pieces set result_id = null",
-		"the plan was not approved":       "delete from verdicts where duty = 'plan_review'",
-		"a requirement has no test":       "delete from test_results; delete from tests where requirement = 2",
-		"the tests were not tested":       "delete from test_results; delete from test_runs where purpose = 'testing'",
-		"a test has not passed":           "update test_results set passed = false where (run_id, test_id) = (select run_id, test_id from test_results order by 1 desc, 2 limit 1)",
-		"two passing judges":              "delete from verdicts where duty = 'judge' and slot = 7",
-		"the audit did not pass":          "update verdicts set passed = false where duty = 'audit'",
-		"the description was not checked": "delete from verdicts where duty = 'check_description'",
-		"an objection is open":            "insert into objections (piece_id, raised_by, body) select 1, min(id), 'x' from attempts",
-		"the run was cancelled":           "update runs set status = 'cancelled'",
-	} {
-		err := r.db.Tx(ctx, "x", func(tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, sql)
+	// unrun takes away every result of these tests.
+	unrun := func(tx *store.Tx, where store.Where) []int64 {
+		tests, err := store.Find[store.Test](tx, where)
+		r.ok(err)
+		var ids []int64
+		for _, t := range tests {
+			ids = append(ids, t.ID)
+		}
+		_, err = store.Delete[store.TestResult](tx, store.Where{"test_id": ids})
+		r.ok(err)
+		return ids
+	}
+	for want, change := range map[string]func(*store.Tx) error{
+		"": func(*store.Tx) error { return nil },
+		"there is no current result": func(tx *store.Tx) error {
+			return store.Unchecked(tx, func() error { return store.Set[store.Piece](tx, piece, store.Fields{"result_id": nil}) })
+		},
+		"the plan was not approved": func(tx *store.Tx) error {
+			_, err := store.Delete[store.Verdict](tx, store.Where{"duty": "plan_review"})
+			return err
+		},
+		"a requirement has no test": func(tx *store.Tx) error {
+			unrun(tx, store.Where{"piece_id": piece})
+			_, err := store.Delete[store.Test](tx, store.Where{"requirement": 2})
+			return err
+		},
+		"the tests were not tested": func(tx *store.Tx) error {
+			unrun(tx, store.Where{"piece_id": piece})
+			_, err := store.Delete[store.TestRun](tx, store.Where{"purpose": "testing"})
+			return err
+		},
+		"a test has not passed": func(tx *store.Tx) error {
+			all, err := store.Find[store.TestResult](tx, store.Where{"passed": []bool{true, false}}, "run_id desc", "test_id")
 			r.ok(err)
+			_, err = store.SetWhere[store.TestResult](tx, store.Where{"run_id": all[0].RunID, "test_id": all[0].TestID}, store.Fields{"passed": false})
+			return err
+		},
+		"two passing judges": func(tx *store.Tx) error {
+			_, err := store.Delete[store.Verdict](tx, store.Where{"duty": "judge", "slot": 7})
+			return err
+		},
+		"the audit did not pass": func(tx *store.Tx) error {
+			_, err := store.SetWhere[store.Verdict](tx, store.Where{"duty": "audit"}, store.Fields{"passed": false})
+			return err
+		},
+		"the description was not checked": func(tx *store.Tx) error {
+			_, err := store.Delete[store.Verdict](tx, store.Where{"duty": "check_description"})
+			return err
+		},
+		"an objection is open": func(tx *store.Tx) error {
+			first, err := store.First[store.Attempt](tx, store.Where{"piece_id": piece}, "id")
+			r.ok(err)
+			return store.Add(tx, &store.Objection{PieceID: piece, RaisedBy: first.ID, Body: "x"})
+		},
+		"the run was cancelled": func(tx *store.Tx) error {
+			p, err := store.Get[store.Piece](tx, piece)
+			r.ok(err)
+			return store.Set[store.Run](tx, p.RunID, store.Fields{"status": "cancelled"})
+		},
+	} {
+		err := r.db.Write(ctx, "x", func(tx *store.Tx) error {
+			r.ok(change(tx))
 			got := problems(tx)
 			if want == "" && len(got) > 0 || want != "" && !strings.Contains(strings.Join(got, ";"), want) {
 				t.Errorf("%q: got %q", want, got)
@@ -253,8 +297,10 @@ func TestFinalCheckStopsLanding(t *testing.T) {
 	_, piece := r.start(spec)
 	j := r.until(w, m.CheckDescription)
 	r.do(w, j, "")
-	_, err := r.db.Pool.Exec(ctx, "update verdicts set passed = false where duty = 'audit'")
-	r.ok(err)
+	r.ok(r.db.Write(ctx, "x", func(tx *store.Tx) error {
+		_, err := store.SetWhere[store.Verdict](tx, store.Where{"duty": "audit"}, store.Fields{"passed": false})
+		return err
+	}))
 	r.tests()
 	d, err := r.Piece(ctx, piece)
 	r.ok(err)
@@ -394,7 +440,7 @@ func TestStuckAndRetry(t *testing.T) {
 func TestClaimsAreNeverShared(t *testing.T) {
 	r := newRig(t)
 	runs, workers, tries := 40, 10, 12
-	if pgtest.Thorough() {
+	if testkit.Thorough() {
 		runs, workers, tries = 200, 20, 200
 	}
 	for range runs {
@@ -439,7 +485,13 @@ func TestLeases(t *testing.T) {
 	_, piece := r.start(spec)
 	lost := func() int {
 		var n int
-		r.ok(r.db.Pool.QueryRow(ctx, "select lost from pieces where id = $1", piece).Scan(&n))
+		r.ok(r.db.Read(ctx, func(tx *store.Tx) error {
+			p, err := store.Get[store.Piece](tx, piece)
+			if err == nil {
+				n = p.Lost
+			}
+			return err
+		}))
 		return n
 	}
 	waiting := func() bool { r.clock = r.clock.Add(time.Hour); return len(r.claim(w)) == 1 }
@@ -762,7 +814,19 @@ func TestAuditRules(t *testing.T) {
 	r.ok(json.Unmarshal(a.Result, &unfit))
 	r.tests()
 	var kinds string
-	r.ok(r.db.Pool.QueryRow(ctx, "select string_agg(kind || coalesce(valid::text, '?'), ' ' order by id) from tests where kind in ('blind', 'targeted')").Scan(&kinds))
+	r.ok(r.db.Read(ctx, func(tx *store.Tx) error {
+		tests, err := store.Find[store.Test](tx, store.Where{"kind": []string{"blind", "targeted"}}, "id")
+		var all []string
+		for _, t := range tests {
+			valid := "?"
+			if t.Valid != nil {
+				valid = fmt.Sprint(*t.Valid)
+			}
+			all = append(all, t.Kind+valid)
+		}
+		kinds = strings.Join(all, " ")
+		return err
+	}))
 	if kinds != "blindtrue blindtrue targetedfalse" {
 		t.Fatal(kinds)
 	}

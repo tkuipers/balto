@@ -2,18 +2,14 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"balto/internal/box"
@@ -93,21 +89,14 @@ func mark(name string) string {
 }
 
 func serve(ctx context.Context, addr string) error {
-	dbURL := os.Getenv("BALTO_DATABASE_URL")
-	if dbURL == "" {
-		var err error
-		if dbURL, err = localPostgres(ctx); err != nil {
-			return err
-		}
+	if err := os.MkdirAll(dataDir(), 0o700); err != nil {
+		return err
 	}
-	db, err := store.Open(ctx, dbURL)
+	db, err := store.Open(filepath.Join(dataDir(), "balto.db"))
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		return err
-	}
 	if err := db.BecomeServer(ctx); err != nil {
 		return err
 	}
@@ -160,71 +149,6 @@ func serve(ctx context.Context, addr string) error {
 		return err
 	}
 	return nil
-}
-
-// localPostgres starts Balto's own Postgres in Docker, or finds it running.
-func localPostgres(ctx context.Context) (string, error) {
-	// Each data folder has a database of its own, so that a second Balto, such as one
-	// that is being worked on, never touches the first one's.
-	name := "balto-postgres"
-	if home, err := os.UserHomeDir(); err != nil || dataDir() != filepath.Join(home, ".local", "share", "balto") {
-		name += "-" + mark(dataDir())
-	}
-	docker := func(args ...string) (string, error) {
-		out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
-		if err != nil {
-			return "", fmt.Errorf("docker %s: %s", args[0], strings.TrimSpace(string(out)))
-		}
-		return strings.TrimSpace(string(out)), nil
-	}
-	if err := os.MkdirAll(dataDir(), 0o700); err != nil {
-		return "", err
-	}
-	// The password goes to Docker in a file, since a command line can be read by every user.
-	envFile := filepath.Join(dataDir(), "postgres.env")
-	b, err := os.ReadFile(envFile)
-	if errors.Is(err, os.ErrNotExist) {
-		b = []byte("POSTGRES_PASSWORD=" + rand.Text() + "\n")
-		err = os.WriteFile(envFile, b, 0o600)
-	}
-	if err != nil {
-		return "", err
-	}
-	password := strings.TrimSpace(strings.TrimPrefix(string(b), "POSTGRES_PASSWORD="))
-	if _, err := docker("container", "inspect", name); err == nil {
-		_, err = docker("start", name)
-		if err != nil {
-			return "", err
-		}
-	} else {
-		slog.Info("starting Postgres in Docker", "container", name)
-		if _, err := docker("run", "-d", "--name", name, "--env-file", envFile, "-p", "127.0.0.1::5432",
-			"-v", name+"-data:/var/lib/postgresql", "postgres:18"); err != nil {
-			return "", err
-		}
-	}
-	port, err := docker("port", name, "5432/tcp")
-	if err != nil {
-		return "", err
-	}
-	host, _, _ := strings.Cut(port, "\n")
-	u := (&url.URL{Scheme: "postgres", User: url.UserPassword("postgres", password), Host: host, Path: "/postgres"}).String()
-	for range 60 {
-		c, cancel := context.WithTimeout(ctx, 2*time.Second)
-		var db *store.DB
-		if db, err = store.Open(c, u); err == nil {
-			db.Close()
-			cancel()
-			return u, nil
-		}
-		cancel()
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(time.Second):
-		}
-	}
-	return "", fmt.Errorf("the Postgres in Docker did not become ready: %w", err)
 }
 
 type workerConfig struct {

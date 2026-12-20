@@ -9,10 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"balto/internal/engine"
 	m "balto/internal/machine"
+	"balto/internal/store"
 )
 
 // Message is one thing said in a conversation.
@@ -23,17 +22,17 @@ type Message struct {
 	At     time.Time `json:"at"`
 }
 
-func messages(ctx context.Context, tx pgx.Tx, piece int64) ([]Message, error) {
-	rows, err := tx.Query(ctx, "select id, author, body, at from messages where piece_id = $1 order by id", piece)
-	if err != nil {
-		return nil, err
+func messages(ctx context.Context, tx *store.Tx, piece int64) ([]Message, error) {
+	rows, err := store.Find[store.Message](tx, store.Where{"piece_id": piece}, "id")
+	out := []Message{}
+	for _, r := range rows {
+		out = append(out, Message{ID: r.ID, Author: r.Author, Body: r.Body, At: r.At})
 	}
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[Message])
+	return out, err
 }
 
-func (s *Server) say(ctx context.Context, tx pgx.Tx, piece int64, author, body string) error {
-	_, err := tx.Exec(ctx, "insert into messages (piece_id, author, body, at) values ($1, $2, $3, $4)", piece, author, body, s.now())
-	return err
+func (s *Server) say(ctx context.Context, tx *store.Tx, piece int64, author, body string) error {
+	return store.Add(tx, &store.Message{PieceID: piece, Author: author, Body: body, At: s.now()})
 }
 
 // checkSpec refuses a spec that nothing could be built from. It sets no limit on
@@ -54,78 +53,57 @@ func checkSpec(spec Spec) *Error {
 }
 
 // saveSpec stores the next version of a piece's spec, with its requirements numbered as given, or in order.
-func (s *Server) saveSpec(ctx context.Context, tx pgx.Tx, piece int64, spec Spec, author string, from *int64) (id int64, version int, err error) {
-	if spec.Assumptions == nil {
-		spec.Assumptions = []string{}
-	}
-	if err = tx.QueryRow(ctx, `insert into specs (piece_id, version, title, out_of_scope, assumptions, author, created_at, from_spec)
-		values ($1, 1 + coalesce((select max(version) from specs where piece_id = $1), 0), $2, $3, $4, $5, $6, $7) returning id, version`,
-		piece, spec.Title, spec.OutOfScope, spec.Assumptions, author, s.now(), from).Scan(&id, &version); err != nil {
-		return
-	}
+func (s *Server) saveSpec(ctx context.Context, tx *store.Tx, piece int64, spec Spec, author string, from *int64) (id int64, version int, err error) {
+	now := s.now()
+	row := store.Spec{PieceID: piece, Title: spec.Title, OutOfScope: spec.OutOfScope, Assumptions: spec.Assumptions, Author: author,
+		CreatedAt: &now, FromSpec: from}
+	var reqs []store.Requirement
 	for i, r := range spec.Requirements {
 		if r.Number == 0 {
 			r.Number = i + 1
 		}
-		if _, err = tx.Exec(ctx, "insert into requirements values ($1, $2, $3, $4)", id, r.Number, r.Text, r.Judged); err != nil {
-			return
-		}
+		reqs = append(reqs, store.Requirement{Number: r.Number, Text: r.Text, Judged: r.Judged})
 	}
-	return
+	err = store.AddSpec(tx, &row, reqs)
+	return row.ID, row.Version, err
 }
 
 // newGoal adds a run's goal and starts work on it.
-func (s *Server) newGoal(ctx context.Context, tx pgx.Tx, run int64, spec Spec, from *int64) (int64, error) {
-	var project int64
-	if err := tx.QueryRow(ctx, "select project_id from runs where id = $1", run).Scan(&project); err != nil {
-		return 0, err
-	}
-	// Nothing is built until the project's recipe is proved.
-	setup, err := s.setupFor(ctx, tx, project, run, false, "the project has no recipe yet")
+func (s *Server) newGoal(ctx context.Context, tx *store.Tx, run int64, spec Spec, from *int64) (int64, error) {
+	r, err := store.Get[store.Run](tx, run)
 	if err != nil {
 		return 0, err
 	}
-	var piece int64
-	if err := tx.QueryRow(ctx, "insert into pieces (run_id, created_at) values ($1, $2) returning id", run, s.now()).Scan(&piece); err != nil {
+	// Nothing is built until the project's recipe is proved.
+	setup, err := s.setupFor(ctx, tx, r.ProjectID, run, false, "the project has no recipe yet")
+	if err != nil {
 		return 0, err
 	}
+	row := store.Piece{RunID: run, Kind: "goal", CreatedAt: s.now()}
+	if err := store.Add(tx, &row); err != nil {
+		return 0, err
+	}
+	piece := row.ID
 	if _, _, err := s.saveSpec(ctx, tx, piece, spec, "server", from); err != nil {
 		return 0, err
 	}
 	if setup != 0 {
-		if _, err := tx.Exec(ctx, "insert into piece_after values ($1, $2)", piece, setup); err != nil {
+		if err := store.Add(tx, &store.PieceAfter{PieceID: piece, AfterID: setup}); err != nil {
 			return 0, err
 		}
 	}
-	p, err := engine.Lock(ctx, tx, piece, false)
+	p, err := engine.Lock(tx, piece)
 	if err != nil {
 		return 0, err
 	}
-	return piece, engine.Apply(ctx, tx, p, engine.Change{Event: m.Event{Kind: m.Created}}, s.now())
+	return piece, engine.Apply(tx, p, engine.Change{Event: m.Event{Kind: m.Created}}, s.now())
 }
 
 // Feature is one requirement that a project has already met, or is being built to meet.
-type Feature struct {
-	Piece    int64   `json:"piece"`
-	Run      int64   `json:"run"`
-	Title    string  `json:"title"`
-	State    m.State `json:"state"`
-	Number   int     `json:"requirement"`
-	Text     string  `json:"text"`
-	Judged   bool    `json:"judged,omitempty"`
-	Finished bool    `json:"finished"`
-}
+type Feature = store.Feature
 
-func (s *Server) features(ctx context.Context, tx pgx.Tx, project int64) ([]Feature, error) {
-	rows, err := tx.Query(ctx, `select p.id, p.run_id, sp.title, p.state, q.number, q.text, q.judged, p.state = 'accepted'
-		from pieces p join runs r on r.id = p.run_id and r.project_id = $1
-		join specs sp on sp.id = (select id from specs where piece_id = p.id order by version desc limit 1)
-		join requirements q on q.spec_id = sp.id
-		where p.kind = 'goal' and p.state <> 'withdrawn' order by p.id, q.number`, project)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[Feature])
+func (s *Server) features(ctx context.Context, tx *store.Tx, project int64) ([]Feature, error) {
+	return store.Features(tx, project)
 }
 
 // What agents do in a conversation.
@@ -139,9 +117,11 @@ func (c *call) getConversation(ctx context.Context) (v PieceView, err error) {
 		if v.Spec, err = c.s.spec(ctx, c.tx, id); err != nil {
 			return
 		}
-		if err = c.tx.QueryRow(ctx, "select version from specs where id = $1", id).Scan(&v.Version); err != nil {
+		var sp *store.Spec
+		if sp, err = store.Get[store.Spec](c.tx, id); err != nil {
 			return
 		}
+		v.Version = sp.Version
 	}
 	switch c.a.Key.Duty {
 	case m.Plan:
@@ -149,11 +129,10 @@ func (c *call) getConversation(ctx context.Context) (v PieceView, err error) {
 		if v.Messages, err = messages(ctx, c.tx, c.p.ID); err != nil || len(v.Messages) == 0 {
 			return
 		}
-		if err = c.tx.QueryRow(ctx, "select coalesce(max(seen), 0) from attempts where piece_id = $1 and duty = 'plan' and outcome = 'done'", c.p.ID).
-			Scan(&v.Answered); err != nil {
+		if v.Answered, err = store.Answered(c.tx, c.p.ID); err != nil {
 			return
 		}
-		_, err = c.tx.Exec(ctx, "update attempts set seen = $2 where id = $1", c.a.ID, v.Messages[len(v.Messages)-1].ID)
+		err = store.Set[store.Attempt](c.tx, c.a.ID, store.Fields{"seen": v.Messages[len(v.Messages)-1].ID})
 	case m.CheckSpec:
 		// The spec alone: it must make sense to somebody who was not there.
 	case m.Analyse, m.CheckChanges:
@@ -164,11 +143,7 @@ func (c *call) getConversation(ctx context.Context) (v PieceView, err error) {
 			v.Changes, err = changeList(ctx, c.tx, *c.p.ChangesID)
 			return
 		}
-		var rows pgx.Rows
-		if rows, err = c.tx.Query(ctx, "select reason from transitions where piece_id = $1 and charged = 'analyst' and reason <> '' order by id", c.p.ID); err != nil {
-			return
-		}
-		v.Failures, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		v.Failures, err = store.Reasons(c.tx, c.p.ID, "analyst")
 	}
 	return
 }
@@ -195,9 +170,8 @@ func (c *call) updateSpec(ctx context.Context, args []byte) (any, error) {
 	return map[string]int{"version": version}, err
 }
 
-func latestVersion(ctx context.Context, tx pgx.Tx, piece int64) (v int, err error) {
-	err = tx.QueryRow(ctx, "select coalesce(max(version), 0) from specs where piece_id = $1", piece).Scan(&v)
-	return
+func latestVersion(ctx context.Context, tx *store.Tx, piece int64) (int, error) {
+	return store.LatestVersion(tx, piece)
 }
 
 // reply ends a planner's job. It answers the user; only the user can end the conversation.
@@ -211,10 +185,8 @@ func (c *call) reply(ctx context.Context, args []byte, ready bool) (any, error) 
 	if strings.TrimSpace(in.Text) == "" {
 		return nil, refuse("bad_arguments", "a message cannot be empty")
 	}
-	var seen int64
-	var more bool
-	if err := c.tx.QueryRow(ctx, `select seen, exists (select from messages where piece_id = a.piece_id and author <> 'planner' and id > a.seen)
-		from attempts a where id = $1`, c.a.ID).Scan(&seen, &more); err != nil {
+	seen, more, err := store.Unanswered(c.tx, c.a.ID)
+	if err != nil {
 		return nil, err
 	}
 	if seen == 0 {
@@ -230,7 +202,7 @@ func (c *call) reply(ctx context.Context, args []byte, ready bool) (any, error) 
 	if err := c.s.say(ctx, c.tx, c.p.ID, "planner", in.Text); err != nil {
 		return nil, err
 	}
-	return none{}, engine.Apply(ctx, c.tx, c.p, engine.Change{Event: m.Event{Kind: kind, More: more}, Attempt: c.a.ID}, c.s.now())
+	return none{}, engine.Apply(c.tx, c.p, engine.Change{Event: m.Event{Kind: kind, More: more}, Attempt: c.a.ID}, c.s.now())
 }
 
 // Finding is something a cold reader could not make sense of, or would not know how to test.
@@ -263,7 +235,11 @@ func (c *call) submitSpecCheck(ctx context.Context, args []byte) (any, error) {
 		}
 		said = append(said, line)
 	}
-	if _, err := c.tx.Exec(ctx, "insert into spec_checks values ($1, $2, $3)", c.a.ID, c.p.PinnedSpec, in.Findings); err != nil {
+	if c.p.PinnedSpec == nil {
+		return nil, refuse("no_spec", "there is no spec to check")
+	}
+	findings, _ := json.Marshal(in.Findings)
+	if err := store.Add(c.tx, &store.SpecCheck{AttemptID: c.a.ID, SpecID: *c.p.PinnedSpec, Findings: findings}); err != nil {
 		return nil, err
 	}
 	kind := m.SpecClear
@@ -312,9 +288,16 @@ type ChangeList struct {
 	Status  string       `json:"status,omitempty"`
 }
 
-func changeList(ctx context.Context, tx pgx.Tx, id int64) (*ChangeList, error) {
-	l := &ChangeList{}
-	return l, tx.QueryRow(ctx, "select items, clashes, status from change_lists where id = $1", id).Scan(&l.Items, &l.Clashes, &l.Status)
+func changeList(ctx context.Context, tx *store.Tx, id int64) (*ChangeList, error) {
+	row, err := store.Get[store.ChangeList](tx, id)
+	if err != nil {
+		return nil, err
+	}
+	l := &ChangeList{Status: row.Status}
+	if err := json.Unmarshal(row.Items, &l.Items); err != nil {
+		return nil, err
+	}
+	return l, json.Unmarshal(row.Clashes, &l.Clashes)
 }
 
 func find(fs []Feature, piece int64, number int) *Feature {
@@ -418,10 +401,11 @@ func (c *call) submitChanges(ctx context.Context, args []byte) (any, error) {
 		return nil, e
 	}
 	if code {
-		var base string
-		if err := c.tx.QueryRow(ctx, "select base from attempts where id = $1", c.a.ID).Scan(&base); err != nil {
+		mine, err := store.Get[store.Attempt](c.tx, c.a.ID)
+		if err != nil {
 			return nil, err
 		}
+		base := mine.Base
 		for i, it := range in.Items {
 			for _, p := range it.Paths {
 				if it.Action != "add" && !c.s.cfg.Repos.Has(ctx, c.p.ProjectID, base, p) {
@@ -430,12 +414,13 @@ func (c *call) submitChanges(ctx context.Context, args []byte) (any, error) {
 			}
 		}
 	}
-	var id int64
-	if err := c.tx.QueryRow(ctx, "insert into change_lists (piece_id, attempt_id, spec_id, items, clashes, at) values ($1, $2, $3, $4, $5, $6) returning id",
-		c.p.ID, c.a.ID, c.p.PinnedSpec, in.Items, in.Clashes, c.s.now()).Scan(&id); err != nil {
+	items, _ := json.Marshal(in.Items)
+	clashes, _ := json.Marshal(in.Clashes)
+	l := store.ChangeList{PieceID: c.p.ID, AttemptID: c.a.ID, SpecID: *c.p.PinnedSpec, Items: items, Clashes: clashes, Status: "open", At: c.s.now()}
+	if err := store.Add(c.tx, &l); err != nil {
 		return nil, err
 	}
-	return none{}, c.apply(ctx, m.ChangesSubmitted, id, "")
+	return none{}, c.apply(ctx, m.ChangesSubmitted, l.ID, "")
 }
 
 func (c *call) submitChangeCheck(ctx context.Context, args []byte) (any, error) {
@@ -451,8 +436,7 @@ func (c *call) submitChangeCheck(ctx context.Context, args []byte) (any, error) 
 	}
 	id := *c.p.ChangesID
 	status := func(s string) error {
-		_, err := c.tx.Exec(ctx, "update change_lists set status = $2 where id = $1", id, s)
-		return err
+		return store.Set[store.ChangeList](c.tx, id, store.Fields{"status": s})
 	}
 	if !in.Pass {
 		if strings.TrimSpace(in.Reason) == "" {
@@ -474,7 +458,7 @@ func (c *call) submitChangeCheck(ctx context.Context, args []byte) (any, error) 
 		if err := status("asked"); err != nil {
 			return nil, err
 		}
-		return none{}, engine.Apply(ctx, c.tx, c.p, engine.Change{Event: m.Event{Kind: m.ChangesApproved, Ask: true}, Attempt: c.a.ID,
+		return none{}, engine.Apply(c.tx, c.p, engine.Change{Event: m.Event{Kind: m.ChangesApproved, Ask: true}, Attempt: c.a.ID,
 			Reason: "the user has to decide something first"}, c.s.now())
 	}
 	if err := status("done"); err != nil {
@@ -497,10 +481,12 @@ func (c *call) questions(ctx context.Context, list int64) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var told, ask []string
-	if err := c.tx.QueryRow(ctx, "select accepted_clashes from conversations where piece_id = $1", c.p.ID).Scan(&told); err != nil {
+	var ask []string
+	conv, err := store.First[store.Conversation](c.tx, store.Where{"piece_id": c.p.ID})
+	if err != nil {
 		return nil, err
 	}
+	told := []string(conv.AcceptedClashes)
 	for _, it := range l.Items {
 		f := find(existing, it.Piece, it.Existing)
 		if f != nil && f.Finished && (it.Action == "change" || it.Action == "remove") {
@@ -518,17 +504,17 @@ func (c *call) questions(ctx context.Context, list int64) ([]string, error) {
 		ask = append(ask, fmt.Sprintf("This clashes with something you asked for earlier: %q (piece %d). %s. Sign off again if you want it anyway.",
 			f.Text, f.Piece, strings.TrimSuffix(cl.Why, ".")))
 	}
-	_, err = c.tx.Exec(ctx, "update conversations set accepted_clashes = $2 where piece_id = $1", c.p.ID, told)
+	_, err = store.SetWhere[store.Conversation](c.tx, store.Where{"piece_id": c.p.ID}, store.Fields{"accepted_clashes": store.List[string](told)})
 	return ask, err
 }
 
 // proceed records a sign-off once it counts, and hands the work over when
-// nothing stands in the way. The caller holds the project's lock.
-func (s *Server) proceed(ctx context.Context, tx pgx.Tx, p *engine.Piece) error {
+// nothing stands in the way. The caller is in a writing transaction.
+func (s *Server) proceed(ctx context.Context, tx *store.Tx, p *engine.Piece) error {
 	if p.Snap.State != m.Analysing && p.Snap.State != m.HandedOff {
 		return nil
 	}
-	if _, err := tx.Exec(ctx, "update specs set signed_at = $2 where id = $1 and signed_at is null", p.PinnedSpec, s.now()); err != nil {
+	if _, err := store.SetWhere[store.Spec](tx, store.Where{"id": p.PinnedSpec, "signed_at": nil}, store.Fields{"signed_at": s.now()}); err != nil {
 		return err
 	}
 	if p.Snap.State != m.HandedOff {
@@ -549,23 +535,25 @@ func (s *Server) proceed(ctx context.Context, tx pgx.Tx, p *engine.Piece) error 
 		}
 	}
 	if len(adds.Requirements) == 0 {
-		tag, err := tx.Exec(ctx, "update runs set status = 'finished', finished_at = $2 where id = $1 and status = 'planning'", p.RunID, s.now())
-		if err != nil || tag.RowsAffected() == 0 {
+		n, err := store.SetWhere[store.Run](tx, store.Where{"id": p.RunID, "status": "planning"}, store.Fields{"status": "finished", "finished_at": s.now()})
+		if err != nil || n == 0 {
 			return err
 		}
 		return s.withdrawSetup(ctx, tx, p.RunID, "nothing is to be built in this run")
 	}
 	run := p.RunID
 	if p.RunStatus != "planning" { // the run it was meant to change ended in the meantime
-		if err := tx.QueryRow(ctx, "insert into runs (project_id, status, created_at) values ($1, 'active', $2) returning id", p.ProjectID, s.now()).Scan(&run); err != nil {
+		r := store.Run{ProjectID: p.ProjectID, Status: "active", CreatedAt: s.now()}
+		if err := store.Add(tx, &r); err != nil {
 			return err
 		}
+		run = r.ID
 	}
 	var most *int
 	if n := defaultAttempts; p.Work != "toy" {
 		most = &n
 	}
-	if _, err := tx.Exec(ctx, "update runs set status = 'active', max_attempts = $2 where id = $1", run, most); err != nil {
+	if err := store.Set[store.Run](tx, run, store.Fields{"status": "active", "max_attempts": most}); err != nil {
 		return err
 	}
 	piece, err := s.newGoal(ctx, tx, run, adds, p.PinnedSpec)
@@ -577,7 +565,7 @@ func (s *Server) proceed(ctx context.Context, tx pgx.Tx, p *engine.Piece) error 
 
 // applyChanges gives every goal in progress that the list affects a new version of
 // its spec. It returns what is left for a new goal.
-func (s *Server) applyChanges(ctx context.Context, tx pgx.Tx, p *engine.Piece, spec Spec, l *ChangeList) (Spec, error) {
+func (s *Server) applyChanges(ctx context.Context, tx *store.Tx, p *engine.Piece, spec Spec, l *ChangeList) (Spec, error) {
 	adds := spec
 	adds.Requirements = nil
 	for _, r := range spec.Requirements {
@@ -589,10 +577,8 @@ func (s *Server) applyChanges(ctx context.Context, tx pgx.Tx, p *engine.Piece, s
 		}
 	}
 	// The goal of the run that this conversation is about, if it is still being built.
-	var target int64
-	err := tx.QueryRow(ctx, `select g.id from conversations c join pieces g on g.run_id = c.target_run and g.kind = 'goal'
-		where c.piece_id = $1 and g.state not in ('accepted', 'withdrawn')`, p.ID).Scan(&target)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	target, err := store.TargetGoal(tx, p.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return adds, err
 	}
 	affected := map[int64]bool{}
@@ -610,7 +596,7 @@ func (s *Server) applyChanges(ctx context.Context, tx pgx.Tx, p *engine.Piece, s
 	}
 	slices.Sort(order)
 	for _, id := range order {
-		g, err := engine.Lock(ctx, tx, id, false)
+		g, err := engine.Lock(tx, id)
 		if err != nil {
 			return adds, err
 		}
@@ -648,13 +634,13 @@ func (s *Server) applyChanges(ctx context.Context, tx pgx.Tx, p *engine.Piece, s
 			next.OutOfScope = strings.TrimSpace(next.OutOfScope + " " + spec.OutOfScope)
 		}
 		if len(next.Requirements) == 0 {
-			if err := engine.Apply(ctx, tx, g, engine.Change{Event: m.Event{Kind: m.RunCancelled}, Reason: "everything it was for was removed"}, s.now()); err != nil {
+			if err := engine.Apply(tx, g, engine.Change{Event: m.Event{Kind: m.RunCancelled}, Reason: "everything it was for was removed"}, s.now()); err != nil {
 				return adds, err
 			}
 			if err := s.withdrawBelow(ctx, tx, id, m.RunCancelled, "everything it was for was removed"); err != nil {
 				return adds, err
 			}
-			if _, err := tx.Exec(ctx, "update runs set status = 'cancelled' where id = $1", g.RunID); err != nil {
+			if err := store.Set[store.Run](tx, g.RunID, store.Fields{"status": "cancelled"}); err != nil {
 				return adds, err
 			}
 			continue
@@ -663,14 +649,14 @@ func (s *Server) applyChanges(ctx context.Context, tx pgx.Tx, p *engine.Piece, s
 			return adds, err
 		}
 		// Auditors' tests outlive a result, but not the requirement they were written for.
-		if _, err := tx.Exec(ctx, `update tests set fair = false, unfair = 'the spec changed', questioned = false
-			where piece_id = $1 and requirement = any($2)`, id, touched); err != nil {
+		if _, err := store.SetWhere[store.Test](tx, store.Where{"piece_id": id, "requirement": touched},
+			store.Fields{"fair": false, "unfair": "the spec changed", "questioned": false}); err != nil {
 			return adds, err
 		}
-		if _, err := tx.Exec(ctx, "update tests set questioned = false where piece_id = $1", id); err != nil {
+		if _, err := store.SetWhere[store.Test](tx, store.Where{"piece_id": id}, store.Fields{"questioned": false}); err != nil {
 			return adds, err
 		}
-		if err := engine.Apply(ctx, tx, g, engine.Change{Event: m.Event{Kind: m.SpecChanged}, Reason: "the user changed what is wanted"}, s.now()); err != nil {
+		if err := engine.Apply(tx, g, engine.Change{Event: m.Event{Kind: m.SpecChanged}, Reason: "the user changed what is wanted"}, s.now()); err != nil {
 			return adds, err
 		}
 		// What has landed stays, and the goal is planned again from the code as it is.
@@ -727,22 +713,23 @@ func (s *Server) OpenConversation(ctx context.Context, q OpenRequest) (opened bo
 	} else if q.Yes {
 		return false, refuse("bad_request", "only a written spec can be signed off in advance")
 	}
-	err = s.db.Tx(ctx, "open conversation", func(tx pgx.Tx) error {
+	err = s.db.Write(ctx, "open conversation", func(tx *store.Tx) error {
 		opened = false
-		var project int64
-		err := tx.QueryRow(ctx, "select id from projects where name = $1 for no key update", q.Project).Scan(&project)
-		if errors.Is(err, pgx.ErrNoRows) {
+		j, err := store.First[store.Project](tx, store.Where{"name": q.Project})
+		if errors.Is(err, store.ErrNotFound) {
 			return refuse("not_found", "there is no project called %q", q.Project)
 		} else if err != nil {
 			return err
 		}
+		project := j.ID
 		var piece int64
-		err = tx.QueryRow(ctx, "select piece_id from conversations where project_id = $1 and not closed", project).Scan(&piece)
+		open, err := store.First[store.Conversation](tx, store.Where{"project_id": project, "closed": false})
 		if err == nil {
+			piece = open.PieceID
 			if q.Run != 0 || q.New {
 				return refuse("already_open", "there is already an open conversation about %s; finish or abandon it first", q.Project)
 			}
-		} else if !errors.Is(err, pgx.ErrNoRows) {
+		} else if !errors.Is(err, store.ErrNotFound) {
 			return err
 		} else if piece, err = s.startConversation(ctx, tx, project, q); err != nil {
 			return err
@@ -752,7 +739,7 @@ func (s *Server) OpenConversation(ctx context.Context, q OpenRequest) (opened bo
 		if q.Spec == nil {
 			return nil
 		}
-		p, err := engine.Lock(ctx, tx, piece, true)
+		p, err := engine.Lock(tx, piece)
 		if err != nil {
 			return err
 		}
@@ -771,16 +758,15 @@ func (s *Server) OpenConversation(ctx context.Context, q OpenRequest) (opened bo
 }
 
 // byUser applies something the user did, or says why it cannot be done now.
-func (s *Server) byUser(ctx context.Context, tx pgx.Tx, p *engine.Piece, e m.Event) error {
+func (s *Server) byUser(ctx context.Context, tx *store.Tx, p *engine.Piece, e m.Event) error {
 	if p.Snap.State == m.Analysing {
 		return refuse("signed_off", "you have signed this off, and the analyst is working on it; wait for that, or abandon it")
 	}
-	return engine.Apply(ctx, tx, p, engine.Change{Event: e}, s.now())
+	return engine.Apply(tx, p, engine.Change{Event: e}, s.now())
 }
 
-func (s *Server) startConversation(ctx context.Context, tx pgx.Tx, project int64, q OpenRequest) (int64, error) {
-	busy, err := ids(ctx, tx, `select r.id from runs r join pieces g on g.run_id = r.id and g.kind = 'goal' and g.state not in ('accepted', 'withdrawn')
-		where r.project_id = $1 and r.status in ('active', 'paused') order by r.id`, project)
+func (s *Server) startConversation(ctx context.Context, tx *store.Tx, project int64, q OpenRequest) (int64, error) {
+	busy, err := store.BusyRuns(tx, project)
 	if err != nil {
 		return 0, err
 	}
@@ -800,38 +786,42 @@ func (s *Server) startConversation(ctx context.Context, tx pgx.Tx, project int64
 	var run int64
 	if target != nil {
 		run = *target
-	} else if err := tx.QueryRow(ctx, "insert into runs (project_id, status, created_at) values ($1, 'planning', $2) returning id", project, s.now()).Scan(&run); err != nil {
-		return 0, err
+	} else {
+		r := store.Run{ProjectID: project, Status: "planning", CreatedAt: s.now()}
+		if err := store.Add(tx, &r); err != nil {
+			return 0, err
+		}
+		run = r.ID
 	}
 	// The project's recipe is worked out while the user talks, so that it is ready at the sign-off.
 	if _, err := s.setupFor(ctx, tx, project, run, false, "the project has no recipe yet"); err != nil {
 		return 0, err
 	}
-	var piece int64
-	if err := tx.QueryRow(ctx, "insert into pieces (run_id, kind, created_at) values ($1, 'plan', $2) returning id", run, s.now()).Scan(&piece); err != nil {
+	row := store.Piece{RunID: run, Kind: "plan", CreatedAt: s.now()}
+	if err := store.Add(tx, &row); err != nil {
 		return 0, err
 	}
-	if _, err := tx.Exec(ctx, "insert into conversations (piece_id, project_id, target_run, created_at) values ($1, $2, $3, $4)", piece, project, target, s.now()); err != nil {
+	piece := row.ID
+	if err := store.Add(tx, &store.Conversation{PieceID: piece, ProjectID: project, TargetRun: target, CreatedAt: s.now()}); err != nil {
 		return 0, err
 	}
-	p, err := engine.Lock(ctx, tx, piece, true)
+	p, err := engine.Lock(tx, piece)
 	if err != nil {
 		return 0, err
 	}
-	return piece, engine.Apply(ctx, tx, p, engine.Change{Event: m.Event{Kind: m.Opened}}, s.now())
+	return piece, engine.Apply(tx, p, engine.Change{Event: m.Event{Kind: m.Opened}}, s.now())
 }
 
-// talk runs fn on a project's open conversation, with the whole project locked.
-func (s *Server) talk(ctx context.Context, name, project string, fn func(pgx.Tx, *engine.Piece) error) error {
-	return s.db.Tx(ctx, name, func(tx pgx.Tx) error {
-		var piece int64
-		err := tx.QueryRow(ctx, `select c.piece_id from conversations c join projects p on p.id = c.project_id where p.name = $1 and not c.closed`, project).Scan(&piece)
-		if errors.Is(err, pgx.ErrNoRows) {
+// talk runs fn on a project's open conversation, in one writing transaction.
+func (s *Server) talk(ctx context.Context, name, project string, fn func(*store.Tx, *engine.Piece) error) error {
+	return s.db.Write(ctx, name, func(tx *store.Tx) error {
+		piece, err := store.OpenConversation(tx, project)
+		if errors.Is(err, store.ErrNotFound) {
 			return refuse("not_found", "there is no open conversation about %q", project)
 		} else if err != nil {
 			return err
 		}
-		p, err := engine.Lock(ctx, tx, piece, true)
+		p, err := engine.Lock(tx, piece)
 		if err != nil {
 			return err
 		}
@@ -846,7 +836,7 @@ func (s *Server) Say(ctx context.Context, project, text string) error {
 	if strings.TrimSpace(text) == "" {
 		return refuse("bad_request", "there is nothing to say")
 	}
-	return s.talk(ctx, "say", project, func(tx pgx.Tx, p *engine.Piece) error {
+	return s.talk(ctx, "say", project, func(tx *store.Tx, p *engine.Piece) error {
 		if err := s.say(ctx, tx, p.ID, "user", text); err != nil {
 			return err
 		}
@@ -859,7 +849,7 @@ func (s *Server) EditSpec(ctx context.Context, project string, spec Spec) (versi
 	if e := checkSpec(spec); e != nil {
 		return 0, e
 	}
-	err = s.talk(ctx, "edit spec", project, func(tx pgx.Tx, p *engine.Piece) error {
+	err = s.talk(ctx, "edit spec", project, func(tx *store.Tx, p *engine.Piece) error {
 		if _, version, err = s.saveSpec(ctx, tx, p.ID, spec, "user", nil); err != nil {
 			return err
 		}
@@ -872,7 +862,7 @@ func (s *Server) EditSpec(ctx context.Context, project string, spec Spec) (versi
 // that version cold, one does so first, and the sign-off counts only if nothing
 // is unclear. Signing off the same version again overrules the auditor.
 func (s *Server) SignOff(ctx context.Context, project string, version int) error {
-	return s.talk(ctx, "sign off", project, func(tx pgx.Tx, p *engine.Piece) error {
+	return s.talk(ctx, "sign off", project, func(tx *store.Tx, p *engine.Piece) error {
 		latest, err := latestVersion(ctx, tx, p.ID)
 		if err != nil {
 			return err
@@ -883,8 +873,8 @@ func (s *Server) SignOff(ctx context.Context, project string, version int) error
 		if version != latest {
 			return refuse("old_version", "the spec is now at version %d, not %d; read it before you sign it off", latest, version)
 		}
-		var read bool
-		if err := tx.QueryRow(ctx, "select exists (select from spec_checks where spec_id = $1)", p.SpecID).Scan(&read); err != nil {
+		read, err := store.Exists[store.SpecCheck](tx, store.Where{"spec_id": p.SpecID})
+		if err != nil {
 			return err
 		}
 		p.PinnedSpec = &p.SpecID
@@ -897,12 +887,12 @@ func (s *Server) SignOff(ctx context.Context, project string, version int) error
 
 // Abandon ends a conversation without building anything.
 func (s *Server) Abandon(ctx context.Context, project string) error {
-	return s.talk(ctx, "abandon", project, func(tx pgx.Tx, p *engine.Piece) error {
-		if err := engine.Apply(ctx, tx, p, engine.Change{Event: m.Event{Kind: m.RunCancelled}, Reason: "the user abandoned it"}, s.now()); err != nil {
+	return s.talk(ctx, "abandon", project, func(tx *store.Tx, p *engine.Piece) error {
+		if err := engine.Apply(tx, p, engine.Change{Event: m.Event{Kind: m.RunCancelled}, Reason: "the user abandoned it"}, s.now()); err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, "update runs set status = 'cancelled' where id = $1 and status = 'planning'", p.RunID)
-		if err != nil || tag.RowsAffected() == 0 {
+		n, err := store.SetWhere[store.Run](tx, store.Where{"id": p.RunID, "status": "planning"}, store.Fields{"status": "cancelled"})
+		if err != nil || n == 0 {
 			return err
 		}
 		return s.withdrawSetup(ctx, tx, p.RunID, "the conversation was abandoned")
@@ -911,16 +901,16 @@ func (s *Server) Abandon(ctx context.Context, project string) error {
 
 // Conversation shows a project's open conversation, or its last one.
 func (s *Server) Conversation(ctx context.Context, project string) (c Conversation, err error) {
-	err = s.db.Tx(ctx, "conversation", func(tx pgx.Tx) error {
+	err = s.db.Read(ctx, func(tx *store.Tx) error {
 		c = Conversation{Project: project}
-		err := tx.QueryRow(ctx, `select c.piece_id, c.target_run from conversations c join projects p on p.id = c.project_id
-			where p.name = $1 order by c.piece_id desc limit 1`, project).Scan(&c.Piece, &c.Target)
-		if errors.Is(err, pgx.ErrNoRows) {
+		conv, err := store.LastConversation(tx, project)
+		if errors.Is(err, store.ErrNotFound) {
 			return refuse("not_found", "nothing has been planned for %q yet", project)
 		} else if err != nil {
 			return err
 		}
-		p, err := engine.Lock(ctx, tx, c.Piece, false)
+		c.Piece, c.Target = conv.PieceID, conv.TargetRun
+		p, err := engine.Lock(tx, c.Piece)
 		if err != nil {
 			return err
 		}
@@ -938,8 +928,10 @@ func (s *Server) Conversation(ctx context.Context, project string) (c Conversati
 			c.Waiting = "you"
 		}
 		if c.Waiting != "you" && c.Waiting != "nobody" {
-			err := tx.QueryRow(ctx, "select doing from attempts where piece_id = $1 and ended_at is null order by id desc limit 1", c.Piece).Scan(&c.Doing)
-			if errors.Is(err, pgx.ErrNoRows) {
+			a, err := store.First[store.Attempt](tx, store.Where{"piece_id": c.Piece, "ended_at": nil}, "id desc")
+			if err == nil {
+				c.Doing = a.Doing
+			} else if errors.Is(err, store.ErrNotFound) {
 				c.Blocked, _, err = s.blocked(ctx, tx, c.Piece)
 			}
 			if err != nil {
@@ -954,47 +946,44 @@ func (s *Server) Conversation(ctx context.Context, project string) (c Conversati
 			if d.Spec, err = s.spec(ctx, tx, p.SpecID); err != nil {
 				return err
 			}
-			var findings []byte
-			if err := tx.QueryRow(ctx, `select version, author, signed_at is not null,
-				(select findings from spec_checks where spec_id = s.id order by attempt_id desc limit 1) from specs s where id = $1`, p.SpecID).
-				Scan(&d.Version, &d.Author, &d.Signed, &findings); err != nil {
+			sp, err := store.Get[store.Spec](tx, p.SpecID)
+			if err != nil {
 				return err
 			}
-			if d.Read = findings != nil; d.Read {
-				if err := json.Unmarshal(findings, &d.Findings); err != nil {
+			d.Version, d.Author, d.Signed = sp.Version, sp.Author, sp.SignedAt != nil
+			check, err := store.First[store.SpecCheck](tx, store.Where{"spec_id": p.SpecID}, "attempt_id desc")
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+			if d.Read = err == nil; d.Read {
+				if err := json.Unmarshal(check.Findings, &d.Findings); err != nil {
 					return err
 				}
 			}
 			c.Draft = d
 		}
-		var list int64
-		err = tx.QueryRow(ctx, "select id from change_lists where piece_id = $1 order by id desc limit 1", c.Piece).Scan(&list)
-		if errors.Is(err, pgx.ErrNoRows) {
+		last, err := store.First[store.ChangeList](tx, store.Where{"piece_id": c.Piece}, "id desc")
+		if errors.Is(err, store.ErrNotFound) {
 			return nil
 		} else if err != nil {
 			return err
 		}
-		c.Changes, err = changeList(ctx, tx, list)
+		c.Changes, err = changeList(ctx, tx, last.ID)
 		return err
 	})
 	return
 }
 
 // blocked says why nobody has started on a piece's waiting jobs, or "".
-func (s *Server) blocked(ctx context.Context, tx pgx.Tx, piece int64) (why string, soon bool, err error) {
+func (s *Server) blocked(ctx context.Context, tx *store.Tx, piece int64) (why string, soon bool, err error) {
 	now := s.now()
-	var duty, kind, outage string
-	var ready time.Time
-	var ok bool
-	err = tx.QueryRow(ctx, `select j.duty, w.kind, j.ready_at, coalesce((select reason from attempts where job_id = j.id and outcome = 'outage' order by id desc limit 1), ''),
-			j.duty = 'vet' or `+checked+`
-		from jobs j join pieces p on p.id = j.piece_id join runs r on r.id = p.run_id join projects w on w.id = r.project_id
-		where j.piece_id = $1 and j.status = 'ready' order by j.id limit 1`, piece).Scan(&duty, &kind, &ready, &outage, &ok)
-	if errors.Is(err, pgx.ErrNoRows) {
+	j, err := store.FirstReadyJob(tx, piece)
+	if errors.Is(err, store.ErrNotFound) {
 		return "", false, nil
 	} else if err != nil {
 		return "", false, err
 	}
+	duty, kind, ready, outage, ok := j.Duty, j.Kind, j.ReadyAt, j.Outage, j.Checked
 	if outage != "" {
 		return "an agent could not run: " + outage, false, nil
 	}
@@ -1004,94 +993,43 @@ func (s *Server) blocked(ctx context.Context, tx pgx.Tx, piece int64) (why strin
 	if now.Sub(ready) < 5*time.Second {
 		return "", false, nil
 	}
-	rows, err := tx.Query(ctx, `select paused, paused_until from workers v where not revoked and last_seen > $1
-		and exists (select from worker_can c where c.worker_id = v.id and c.kind = $2 and c.duty in ('', $3)) order by paused`, now.Add(-s.cfg.Silence), kind, duty)
+	able, err := store.AbleWorkers(tx, now.Add(-s.cfg.Silence), kind, duty)
 	if err != nil {
 		return "", false, err
 	}
-	n := 0
-	var paused string
-	var until *time.Time
-	_, err = pgx.ForEachRow(rows, []any{&paused, &until}, func() error {
-		if n++; n == 1 && paused != "" {
-			if why, soon = paused, until != nil; soon {
-				why += "; it goes on at " + until.Local().Format("15:04 on 2 January")
-			}
+	if len(able) > 0 && able[0].Paused != "" {
+		if why, soon = able[0].Paused, able[0].Until != nil; soon {
+			why += "; it goes on at " + able[0].Until.Local().Format("15:04 on 2 January")
 		}
-		return nil
-	})
-	if n == 0 {
+	}
+	if len(able) == 0 {
 		why = fmt.Sprintf("no connected worker can do this (%s, for %s work)", strings.ReplaceAll(duty, "_", " "), kind)
 	}
 	return why, soon, err
 }
 
 // Need is something that cannot go on without the user.
-type Need struct {
-	Project string    `json:"project"`
-	Piece   int64     `json:"piece,omitempty"`
-	What    string    `json:"what"`
-	Do      string    `json:"do"`
-	Since   time.Time `json:"since"`
-	Kind    string    `json:"kind"` // reply, signoff, stuck, trust, landing, limit, budget or blocked; or wait, if it goes on by itself
-	Run     int64     `json:"run,omitempty"`
-}
+type Need = store.Need
 
 func (s *Server) Needs(ctx context.Context) (needs []Need, err error) {
-	err = s.db.Tx(ctx, "needs", func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `select j.name, p.id,
-				case p.state when 'ready' then 'the spec is ready for your sign-off' when 'talking' then 'the planner is waiting for your reply'
-					else 'stuck: ' || t.reason || coalesce('; ' || (select case when count(*) = 1 then 'piece ' else 'pieces ' end || string_agg(id::text, ', ' order by id)
-						|| case when count(*) = 1 then ' waits' else ' wait' end || ' for it' from (select p.parent_id id where p.parent_id is not null
-							union select piece_id from piece_after where after_id = p.id) x having count(*) > 0), '') end,
-				case when p.state = 'stuck' then 'balto piece ' || p.id || ', then balto piece retry ' || p.id else 'balto plan ' || j.name end,
-				t.at, case p.state when 'ready' then 'signoff' when 'talking' then 'reply' else 'stuck' end, r.id
-			from pieces p join runs r on r.id = p.run_id join projects j on j.id = r.project_id
-			join transitions t on t.id = (select max(id) from transitions where piece_id = p.id)
-			where p.state in ('ready', 'stuck') or (p.state = 'talking' and p.replied) order by t.at`)
-		if err != nil {
-			return err
-		}
-		if needs, err = pgx.CollectRows(rows, pgx.RowToStructByPos[Need]); err != nil {
+	err = s.db.Read(ctx, func(tx *store.Tx) error {
+		if needs, err = store.WaitingForUser(tx); err != nil {
 			return err
 		}
 		// Only the user clears what a check of the code found.
-		rows, err = tx.Query(ctx, `select j.name, p.id, 'the check of its code found: ' || coalesce((select string_agg(c.path || ': ' || c.problem, '; ' order by c.id)
-				from concerns c where c.piece_id = p.id and c.cleared_at is null), 'nothing it could name'),
-				'balto trust ' || j.name || ' if you trust it all the same, or balto run cancel ' || r.id || ' to drop the work', t.at, 'trust', r.id
-			from pieces p join runs r on r.id = p.run_id join projects j on j.id = r.project_id
-			join transitions t on t.id = (select max(id) from transitions where piece_id = p.id)
-			where p.state = 'flagged' order by t.at`)
-		if err != nil {
-			return err
-		}
-		flagged, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Need])
+		flagged, err := store.Flagged(tx)
 		if err != nil {
 			return err
 		}
 		needs = append(needs, flagged...)
-		if err := s.waiting(ctx, tx, &needs); err != nil {
-			return err
-		}
-		return nil
+		return s.waiting(ctx, tx, &needs)
 	})
 	return
 }
 
 // waiting adds the work that nobody can start on, and the runs that have used up their agent runs.
-func (s *Server) waiting(ctx context.Context, tx pgx.Tx, needs *[]Need) error {
-	rows, err := tx.Query(ctx, `select w.name, p.id, min(j.ready_at) from jobs j join pieces p on p.id = j.piece_id join runs r on r.id = p.run_id join projects w on w.id = r.project_id
-		where j.status = 'ready' and r.status in ('active', 'planning') and (j.ready_at < $1 or exists (select from attempts where job_id = j.id and outcome = 'outage'))
-		group by w.name, p.id order by 3`, s.now().Add(-10*time.Second))
-	if err != nil {
-		return err
-	}
-	type idle struct {
-		Project string
-		Piece   int64
-		Since   time.Time
-	}
-	waiting, err := pgx.CollectRows(rows, pgx.RowToStructByPos[idle])
+func (s *Server) waiting(ctx context.Context, tx *store.Tx, needs *[]Need) error {
+	waiting, err := store.IdlePieces(tx, s.now().Add(-10*time.Second))
 	if err != nil {
 		return err
 	}
@@ -1110,49 +1048,12 @@ func (s *Server) waiting(ctx context.Context, tx pgx.Tx, needs *[]Need) error {
 			*needs = append(*needs, Need{Project: w.Project, Piece: w.Piece, What: why, Do: "balto status shows the workers", Since: w.Since, Kind: kind})
 		}
 	}
-	rows, err = tx.Query(ctx, `select w.name, l.piece_id, 'finished work cannot land: ' || l.detail, 'commit or put away your changes in ' || w.repo || '; it tries again by itself', l.at, 'landing', r.id
-		from landings l join pieces p on p.id = l.piece_id join runs r on r.id = p.run_id join projects w on w.id = r.project_id where l.status = 'blocked' order by l.id`)
-	if err != nil {
-		return err
+	for _, more := range []func(*store.Tx) ([]Need, error){store.BlockedLandings, store.LandingsWaitingForSetup, store.RunsAtLimit, store.OverBudget} {
+		found, err := more(tx)
+		if err != nil {
+			return err
+		}
+		*needs = append(*needs, found...)
 	}
-	blocked, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Need])
-	if err != nil {
-		return err
-	}
-	*needs = append(*needs, blocked...)
-	rows, err = tx.Query(ctx, `select w.name, t.piece_id, 'it waits to land until piece ' || s.id || ' has found out again how the project is built and tested',
-			'nothing; it goes on by itself', t.created_at, 'wait', r.id
-		from test_runs t join pieces p on p.id = t.piece_id join runs r on r.id = p.run_id join projects w on w.id = r.project_id
-		join lateral (select q.id from pieces q join runs u on u.id = q.run_id where u.project_id = w.id and q.kind = 'setup'
-			and q.state not in ('accepted', 'withdrawn') order by q.id limit 1) s on true
-		where t.purpose = 'landing' and t.status in ('queued', 'running') order by t.id`)
-	if err != nil {
-		return err
-	}
-	setup, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Need])
-	if err != nil {
-		return err
-	}
-	*needs = append(*needs, setup...)
-	rows, err = tx.Query(ctx, `select w.name, 0::bigint, 'run ' || r.id || ' has used its ' || r.max_attempts || ' agent runs', 'balto run allow ' || r.id || ' 20', r.created_at, 'limit', r.id
-		from runs r join projects w on w.id = r.project_id where r.status = 'active'
-		and r.max_attempts <= (select count(*) from attempts a join pieces g on g.id = a.piece_id where g.run_id = r.id and g.kind <> 'plan') order by r.id`)
-	if err != nil {
-		return err
-	}
-	over, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Need])
-	if err != nil {
-		return err
-	}
-	*needs = append(*needs, over...)
-	rows, err = tx.Query(ctx, `select w.name, 0::bigint, 'its budget is used up: ' || to_char(project_spent(w.id), 'FM$999990.00') || ' of ' || to_char(w.budget_usd, 'FM$999990.00') || ' is spent, and the next agent could pass that',
-			'balto project budget ' || w.name || ' AMOUNT', min(j.ready_at), 'budget', 0::bigint
-		from projects w join runs r on r.project_id = w.id and r.status in ('active', 'planning') join pieces p on p.run_id = r.id join jobs j on j.piece_id = p.id and j.status = 'ready'
-		where project_room(w.id) <= 0 group by w.id order by w.id`)
-	if err != nil {
-		return err
-	}
-	spent, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Need])
-	*needs = append(*needs, spent...)
-	return err
+	return nil
 }

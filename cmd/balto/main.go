@@ -58,7 +58,7 @@ const usage = `Usage:
   balto piece retry ID [GUIDANCE]           let a stuck piece try again
 
 Environment:
-  BALTO_DATABASE_URL   Postgres to use; without it, one is started in Docker
+  XDG_DATA_HOME        the folder that holds balto/balto.db, Balto's state; ~/.local/share by default
   BALTO_WORKER_TOKEN   the worker's token, if it is not in the worker's file
   BALTO_SOCKET         where the operator's socket is
 `

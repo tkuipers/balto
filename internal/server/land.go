@@ -7,11 +7,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/jackc/pgx/v5"
-
 	"balto/internal/engine"
 	"balto/internal/kind"
 	m "balto/internal/machine"
+	"balto/internal/store"
 )
 
 // land tests a piece on the newest commit, and puts it on the trunk. A record is
@@ -91,8 +90,17 @@ func (s *Server) land(ctx context.Context, w *work, l kind.Lander) error {
 	}
 	var title string
 	var run int64
-	if err := s.db.Tx(ctx, "title", func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, "select s.title, p.run_id from specs s join pieces p on p.id = s.piece_id where p.id = $1 order by s.version desc limit 1", w.Piece).Scan(&title, &run)
+	if err := s.db.Read(ctx, func(tx *store.Tx) error {
+		p, err := store.Get[store.Piece](tx, w.Piece)
+		if err != nil {
+			return err
+		}
+		sp, err := store.First[store.Spec](tx, store.Where{"piece_id": w.Piece}, "version desc")
+		if err != nil {
+			return err
+		}
+		title, run = sp.Title, p.RunID
+		return nil
 	}); err != nil {
 		return retry(err)
 	}
@@ -118,7 +126,7 @@ func (s *Server) land(ctx context.Context, w *work, l kind.Lander) error {
 	// What Balto landed on a trusted commit is trusted too.
 	var seen error
 	if s.cfg.Repos != nil {
-		seen = s.db.Tx(ctx, "look", func(tx pgx.Tx) error { return s.look(ctx, tx, w.ground.Project, s.cfg.Repos.Head(w.ground.Project)) })
+		seen = s.db.Write(ctx, "look", func(tx *store.Tx) error { return s.look(ctx, tx, w.ground.Project, s.cfg.Repos.Head(w.ground.Project)) })
 	}
 	return errors.Join(s.finishRun(ctx, w, findings{results: f.results}), seen)
 }
@@ -126,12 +134,11 @@ func (s *Server) land(ctx context.Context, w *work, l kind.Lander) error {
 // waitForSetup makes the project work out its recipe again, unless that is already
 // happening, and puts the landing back in the queue, where it waits for that.
 func (s *Server) waitForSetup(ctx context.Context, w *work, why string) error {
-	err := s.mine(ctx, w, "set up again", func(tx pgx.Tx, p *engine.Piece) error {
+	err := s.mine(ctx, w, "set up again", func(tx *store.Tx, p *engine.Piece) error {
 		if _, err := s.setupFor(ctx, tx, p.ProjectID, p.RunID, true, why); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, "update test_runs set status = 'queued' where id = $1", w.ID)
-		return err
+		return store.Set[store.TestRun](tx, w.ID, store.Fields{"status": "queued"})
 	})
 	if err != nil {
 		return err
@@ -142,9 +149,8 @@ func (s *Server) waitForSetup(ctx context.Context, w *work, why string) error {
 // waitForCheck puts a landing back in the queue, where it waits until the
 // project's code has been checked.
 func (s *Server) waitForCheck(ctx context.Context, w *work) error {
-	err := s.mine(ctx, w, "wait for the check", func(tx pgx.Tx, p *engine.Piece) error {
-		_, err := tx.Exec(ctx, "update test_runs set status = 'queued' where id = $1", w.ID)
-		return err
+	err := s.mine(ctx, w, "wait for the check", func(tx *store.Tx, p *engine.Piece) error {
+		return store.Set[store.TestRun](tx, w.ID, store.Fields{"status": "queued"})
 	})
 	if err != nil {
 		return err
@@ -158,10 +164,14 @@ var errWaits = errors.New("it waits")
 // arrived reports whether an earlier try got its commit onto the trunk.
 func (s *Server) arrived(ctx context.Context, w *work, l kind.Lander) (bool, error) {
 	var commit string
-	err := s.db.Tx(ctx, "landing seen", func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, "select commit from landings where piece_id = $1 and result_id = $2 and status in ('pending', 'blocked', 'landed')", w.Piece, w.Result).Scan(&commit)
+	err := s.db.Read(ctx, func(tx *store.Tx) error {
+		l, err := store.First[store.Landing](tx, store.Where{"piece_id": w.Piece, "result_id": w.Result, "status": []string{"pending", "blocked", "landed"}})
+		if err == nil {
+			commit = l.Commit
+		}
+		return err
 	})
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, store.ErrNotFound) {
 		return false, nil
 	} else if err != nil {
 		return false, err
@@ -170,21 +180,21 @@ func (s *Server) arrived(ctx context.Context, w *work, l kind.Lander) (bool, err
 	if err != nil || yes {
 		return yes, err
 	}
-	return false, s.db.Tx(ctx, "landing dropped", func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, "update landings set status = 'moved' where piece_id = $1 and status in ('pending', 'blocked')", w.Piece)
+	return false, s.db.Write(ctx, "landing dropped", func(tx *store.Tx) error {
+		_, err := store.SetWhere[store.Landing](tx, store.Where{"piece_id": w.Piece, "status": []string{"pending", "blocked"}}, store.Fields{"status": "moved"})
 		return err
 	})
 }
 
-// mine runs fn if this run still counts, with the piece and its project locked.
-func (s *Server) mine(ctx context.Context, w *work, name string, fn func(pgx.Tx, *engine.Piece) error) error {
-	return s.db.Tx(ctx, name, func(tx pgx.Tx) error {
-		p, err := engine.Lock(ctx, tx, w.Piece, true)
+// mine runs fn if this run still counts, in one writing transaction.
+func (s *Server) mine(ctx context.Context, w *work, name string, fn func(*store.Tx, *engine.Piece) error) error {
+	return s.db.Write(ctx, name, func(tx *store.Tx) error {
+		p, err := engine.Lock(tx, w.Piece)
 		if err != nil {
 			return err
 		}
-		var yes bool
-		if err := tx.QueryRow(ctx, "select status = 'running' and lease = $2 from test_runs where id = $1 for no key update", w.ID, w.Lease).Scan(&yes); err != nil || !yes {
+		r, err := store.Get[store.TestRun](tx, w.ID)
+		if err != nil || r.Status != "running" || r.Lease != w.Lease {
 			return err
 		}
 		return fn(tx, p)
@@ -193,65 +203,61 @@ func (s *Server) mine(ctx context.Context, w *work, name string, fn func(pgx.Tx,
 
 // move puts the piece on the commit that its solution was just tried on.
 func (s *Server) move(ctx context.Context, w *work) error {
-	return s.mine(ctx, w, "move", func(tx pgx.Tx, p *engine.Piece) error {
-		_, err := tx.Exec(ctx, "update pieces set base = $2, stub = $3 where id = $1", p.ID, w.ground.Base, w.ground.Empty)
-		return err
+	return s.mine(ctx, w, "move", func(tx *store.Tx, p *engine.Piece) error {
+		return store.Set[store.Piece](tx, p.ID, store.Fields{"base": w.ground.Base, "stub": w.ground.Empty})
 	})
 }
 
 func (s *Server) conflict(ctx context.Context, w *work, on kind.Ground, why string) error {
-	return s.mine(ctx, w, "conflict", func(tx pgx.Tx, p *engine.Piece) error {
-		if _, err := tx.Exec(ctx, "update test_runs set status = 'failed', ended_at = $2 where id = $1", w.ID, s.now()); err != nil {
+	return s.mine(ctx, w, "conflict", func(tx *store.Tx, p *engine.Piece) error {
+		if err := store.Set[store.TestRun](tx, w.ID, store.Fields{"status": "failed", "ended_at": s.now()}); err != nil {
 			return err
 		}
 		p.Base, p.Stub = on.Base, on.Empty
-		return engine.Apply(ctx, tx, p, engine.Change{Event: m.Event{Kind: m.Conflict, NeedPlan: on.Base == ""}, Reason: why}, s.now())
+		return engine.Apply(tx, p, engine.Change{Event: m.Event{Kind: m.Conflict, NeedPlan: on.Base == ""}, Reason: why}, s.now())
 	})
 }
 
 // record writes down the commit that is about to be pushed. It makes the final
 // check first: once something is on the trunk, it is too late for that.
 func (s *Server) record(ctx context.Context, w *work, f findings, commit string) (ready bool, err error) {
-	err = s.mine(ctx, w, "landing recorded", func(tx pgx.Tx, p *engine.Piece) error {
+	err = s.mine(ctx, w, "landing recorded", func(tx *store.Tx, p *engine.Piece) error {
 		ready = false
 		for id, o := range f.results {
-			if _, err := tx.Exec(ctx, "insert into test_results values ($1, $2, $3, $4, $5) on conflict (run_id, test_id) do update set passed = excluded.passed, failure = excluded.failure, got = excluded.got",
-				w.ID, id, o.Failure == "", o.Failure, o.Got); err != nil {
+			if err := store.PutResult(tx, store.TestResult{RunID: w.ID, TestID: id, Passed: o.Failure == "", Failure: o.Failure, Got: o.Got}, true); err != nil {
 				return err
 			}
 		}
 		// The check wants to see this run passed, which it has; only the push is left.
-		if _, err := tx.Exec(ctx, "update test_runs set status = 'passed' where id = $1", w.ID); err != nil {
+		if err := store.Set[store.TestRun](tx, w.ID, store.Fields{"status": "passed"}); err != nil {
 			return err
 		}
-		problems, err := engine.AcceptProblems(ctx, tx, p.ID)
+		problems, err := engine.AcceptProblems(tx, p.ID)
 		if err != nil {
 			return err
 		}
 		if len(problems) > 0 {
-			return engine.Apply(ctx, tx, p, engine.Change{Event: m.Event{Kind: m.LandingPassed}}, s.now()) // which refuses it, and says why
+			return engine.Apply(tx, p, engine.Change{Event: m.Event{Kind: m.LandingPassed}}, s.now()) // which refuses it, and says why
 		}
-		if _, err := tx.Exec(ctx, "update test_runs set status = 'running' where id = $1", w.ID); err != nil {
+		if err := store.Set[store.TestRun](tx, w.ID, store.Fields{"status": "running"}); err != nil {
 			return err
 		}
 		ready = true
-		_, err = tx.Exec(ctx, "insert into landings (piece_id, result_id, commit, at, base) values ($1, $2, $3, $4, $5)", p.ID, w.Result, commit, s.now(), w.ground.Base)
-		return err
+		return store.Add(tx, &store.Landing{PieceID: p.ID, ResultID: w.Result, Commit: commit, At: s.now(), Base: w.ground.Base, Status: "pending"})
 	})
 	return
 }
 
 // notLanded puts a landing off: at once if the trunk moved, and for a while if the user has to do something.
 func (s *Server) notLanded(ctx context.Context, w *work, how, detail string) error {
-	return s.mine(ctx, w, "not landed", func(tx pgx.Tx, p *engine.Piece) error {
-		if _, err := tx.Exec(ctx, "update landings set status = $2, detail = $3 where piece_id = $1 and status = 'pending'", p.ID, how, detail); err != nil {
+	return s.mine(ctx, w, "not landed", func(tx *store.Tx, p *engine.Piece) error {
+		if _, err := store.SetWhere[store.Landing](tx, store.Where{"piece_id": p.ID, "status": "pending"}, store.Fields{"status": how, "detail": detail}); err != nil {
 			return err
 		}
 		until := s.now()
 		if how == kind.Blocked {
 			until = until.Add(s.cfg.Retry)
 		}
-		_, err := tx.Exec(ctx, "update test_runs set lease_until = $2 where id = $1", w.ID, until)
-		return err
+		return store.Set[store.TestRun](tx, w.ID, store.Fields{"lease_until": until})
 	})
 }

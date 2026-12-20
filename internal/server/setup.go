@@ -6,11 +6,10 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/jackc/pgx/v5"
-
 	"balto/internal/engine"
 	"balto/internal/kind"
 	m "balto/internal/machine"
+	"balto/internal/store"
 )
 
 // setupTitle names every setup piece.
@@ -19,50 +18,50 @@ const setupTitle = "Find out how the project is built and tested"
 // setupFor returns the setup piece that a project's work must wait for, or 0. It
 // makes one in the run if the project has no proved recipe, if its code is not
 // checked, or if again is set, and none is at work already.
-func (s *Server) setupFor(ctx context.Context, tx pgx.Tx, project, run int64, again bool, why string) (int64, error) {
-	var work string
-	var proved, unchecked bool
-	if err := tx.QueryRow(ctx, "select w.kind, w.recipe_id is not null, not "+checked+" from projects w where w.id = $1", project).Scan(&work, &proved, &unchecked); err != nil {
+func (s *Server) setupFor(ctx context.Context, tx *store.Tx, project, run int64, again bool, why string) (int64, error) {
+	j, err := store.Get[store.Project](tx, project)
+	if err != nil {
 		return 0, err
 	}
+	work, proved, unchecked := j.Kind, j.RecipeID != nil, !(j.Kind == "toy" || (j.Trusted != "" && j.Trusted == j.Seen))
 	if work == "toy" {
 		return 0, nil
 	}
-	var id int64
-	err := tx.QueryRow(ctx, `select p.id from pieces p join runs r on r.id = p.run_id where r.project_id = $1 and p.kind = 'setup'
-		and p.state not in ('accepted', 'withdrawn') and r.status in ('planning', 'active', 'paused') order by p.id limit 1`, project).Scan(&id)
-	if err == nil || !errors.Is(err, pgx.ErrNoRows) {
+	id, err := store.OpenSetup(tx, project)
+	if err == nil || !errors.Is(err, store.ErrNotFound) {
 		return id, err
 	}
 	if proved && !again && !unchecked {
 		return 0, nil
 	}
 	// With a proved recipe, a piece made only because the code is unchecked just checks it.
-	if err := tx.QueryRow(ctx, "insert into pieces (run_id, kind, created_at, check_only) values ($1, 'setup', $2, $3) returning id", run, s.now(), proved && !again).Scan(&id); err != nil {
+	row := store.Piece{RunID: run, Kind: "setup", CreatedAt: s.now(), CheckOnly: proved && !again}
+	if err := store.Add(tx, &row); err != nil {
 		return 0, err
 	}
+	id = row.ID
 	if _, _, err := s.saveSpec(ctx, tx, id, Spec{Title: setupTitle}, "server", nil); err != nil {
 		return 0, err
 	}
-	p, err := engine.Lock(ctx, tx, id, false)
+	p, err := engine.Lock(tx, id)
 	if err != nil {
 		return 0, err
 	}
-	return id, engine.Apply(ctx, tx, p, engine.Change{Event: m.Event{Kind: m.Created}, Reason: why}, s.now())
+	return id, engine.Apply(tx, p, engine.Change{Event: m.Event{Kind: m.Created}, Reason: why}, s.now())
 }
 
 // withdrawSetup withdraws the setup pieces of a run that will never run.
-func (s *Server) withdrawSetup(ctx context.Context, tx pgx.Tx, run int64, reason string) error {
-	setups, err := ids(ctx, tx, "select id from pieces where run_id = $1 and kind = 'setup' and state not in ('accepted', 'withdrawn') order by id", run)
+func (s *Server) withdrawSetup(ctx context.Context, tx *store.Tx, run int64, reason string) error {
+	setups, err := store.OpenSetups(tx, run)
 	if err != nil {
 		return err
 	}
 	for _, id := range setups {
-		p, err := engine.Lock(ctx, tx, id, false)
+		p, err := engine.Lock(tx, id)
 		if err != nil {
 			return err
 		}
-		if err := engine.Apply(ctx, tx, p, engine.Change{Event: m.Event{Kind: m.RunCancelled}, Reason: reason}, s.now()); err != nil {
+		if err := engine.Apply(tx, p, engine.Change{Event: m.Event{Kind: m.RunCancelled}, Reason: reason}, s.now()); err != nil {
 			return err
 		}
 	}
@@ -73,19 +72,13 @@ func (s *Server) withdrawSetup(ctx context.Context, tx pgx.Tx, run int64, reason
 // why earlier ones were refused.
 func (c *call) getSetup(ctx context.Context, v PieceView) (PieceView, error) {
 	v.Guidance = c.p.Guidance
-	var last json.RawMessage
-	err := c.tx.QueryRow(ctx, "select solution from results where piece_id = $1 order by id desc limit 1", c.p.ID).Scan(&last)
+	last, err := store.First[store.Result](c.tx, store.Where{"piece_id": c.p.ID}, "id desc")
 	if err == nil {
-		v.Recipe = last
-	} else if !errors.Is(err, pgx.ErrNoRows) {
+		v.Recipe = last.Solution
+	} else if !errors.Is(err, store.ErrNotFound) {
 		return v, err
 	}
-	rows, err := c.tx.Query(ctx, `select reason from transitions where piece_id = $1 and reason <> '' and (charged = $2 or event = 'created') order by id`,
-		c.p.ID, m.Preparer)
-	if err != nil {
-		return v, err
-	}
-	v.Failures, err = pgx.CollectRows(rows, pgx.RowTo[string])
+	v.Failures, err = store.SetupReasons(c.tx, c.p.ID, string(m.Preparer))
 	return v, err
 }
 
@@ -111,15 +104,16 @@ func (c *call) submitRecipe(ctx context.Context, args json.RawMessage) (any, err
 	if e := tooLong("failing", in.Failing, objectionWords); e != nil {
 		return nil, e
 	}
-	if err := c.tx.QueryRow(ctx, "select base from attempts where id = $1", c.a.ID).Scan(&c.p.Base); err != nil {
+	mine, err := store.Get[store.Attempt](c.tx, c.a.ID)
+	if err != nil {
 		return nil, err
 	}
-	var id int64
-	if err := c.tx.QueryRow(ctx, "insert into results (piece_id, attempt_id, solution, failing, created_at) values ($1, $2, $3, $4, $5) returning id",
-		c.p.ID, c.a.ID, in.Recipe, strings.TrimSpace(in.Failing), c.s.now()).Scan(&id); err != nil {
+	c.p.Base = mine.Base
+	r := store.Result{PieceID: c.p.ID, AttemptID: c.a.ID, Solution: in.Recipe, Failing: strings.TrimSpace(in.Failing), CreatedAt: c.s.now()}
+	if err := store.Add(c.tx, &r); err != nil {
 		return nil, err
 	}
-	return none{}, c.apply(ctx, m.RecipeSubmitted, id, "")
+	return none{}, c.apply(ctx, m.RecipeSubmitted, r.ID, "")
 }
 
 // prove builds a recipe's environment and tries it on the commit it was made for.
@@ -146,8 +140,8 @@ func (s *Server) prove(ctx context.Context, w *work) error {
 		ev.Reason = "the server tried the recipe on the newest commit, and it fails there: " + failing +
 			"\n\nIf the project itself is broken, and not the recipe, hand it in again with failing, and say what is wrong."
 	}
-	return s.db.Tx(ctx, "test done proving", func(tx pgx.Tx) error {
-		piece, err := engine.Lock(ctx, tx, w.Piece, true)
+	return s.db.Write(ctx, "test done proving", func(tx *store.Tx) error {
+		piece, err := engine.Lock(tx, w.Piece)
 		if err != nil {
 			return err
 		}
@@ -155,10 +149,9 @@ func (s *Server) prove(ctx context.Context, w *work) error {
 		if ev.Event.Kind == m.RecipeProved {
 			status = "passed"
 		}
-		tag, err := tx.Exec(ctx, "update test_runs set status = $3, ended_at = $4 where id = $1 and lease = $2 and status = 'running'", w.ID, w.Lease, status, s.now())
-		if err != nil || tag.RowsAffected() == 0 {
+		if ok, err := store.FinishRun(tx, w.ID, w.Lease, status, s.now()); err != nil || !ok {
 			return err
 		}
-		return engine.Apply(ctx, tx, piece, ev, s.now())
+		return engine.Apply(tx, piece, ev, s.now())
 	})
 }

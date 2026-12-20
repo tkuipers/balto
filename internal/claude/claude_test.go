@@ -18,9 +18,9 @@ import (
 
 	"balto/internal/client"
 	m "balto/internal/machine"
-	"balto/internal/pgtest"
 	"balto/internal/repo"
 	"balto/internal/server"
+	"balto/internal/testkit"
 	"balto/internal/worker"
 )
 
@@ -140,7 +140,7 @@ func standIn(script string, args []string) {
 // adapter returns one whose Claude Code follows a script.
 func adapter(t *testing.T, script string) *Adapter {
 	t.Helper()
-	pgtest.NeedsDocker(t)
+	testkit.NeedsDocker(t)
 	dir := t.TempDir()
 	self, err := os.Executable()
 	if err != nil {
@@ -314,7 +314,7 @@ func TestCommandLine(t *testing.T) {
 
 // A conversation about a real repository, with the stand-in answering.
 func TestPlanningAboutCode(t *testing.T) {
-	pgtest.NeedsDocker(t)
+	testkit.NeedsDocker(t)
 	ctx := context.Background()
 	src := t.TempDir()
 	git := func(args ...string) {
@@ -331,7 +331,7 @@ func TestPlanningAboutCode(t *testing.T) {
 	git("add", "-A")
 	git("commit", "-qm", "first")
 
-	db, _ := pgtest.DB(t)
+	db := testkit.DB(t)
 	s := server.New(db, server.Config{Repos: &repo.Store{Dir: filepath.Join(t.TempDir(), "repos")}})
 	ts := httptest.NewServer(s.WorkerHandler())
 	defer ts.Close()

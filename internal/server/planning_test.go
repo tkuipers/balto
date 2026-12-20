@@ -8,6 +8,7 @@ import (
 
 	m "balto/internal/machine"
 	"balto/internal/server"
+	"balto/internal/store"
 	"balto/internal/worker"
 )
 
@@ -184,11 +185,36 @@ func TestSignOffNamesTheVersionRead(t *testing.T) {
 	if c := r.conv(); c.State != m.HandedOff || !c.Draft.Signed {
 		t.Fatalf("%s %+v", c.State, c.Draft)
 	}
-	for _, sql := range []string{"update specs set title = 'x' where signed_at is not null",
-		"insert into requirements select id, 9, 'x', false from specs where signed_at is not null",
-		"update requirements set text = 'x'", "update messages set body = 'x'"} {
-		if _, err := r.db.Pool.Exec(ctx, sql); err == nil {
-			t.Errorf("allowed: %s", sql)
+	var signed int64
+	var said int64
+	r.ok(r.db.Read(ctx, func(tx *store.Tx) error {
+		specs, err := store.Find[store.Spec](tx, store.Where{}, "id")
+		for _, s := range specs {
+			if s.SignedAt != nil {
+				signed = s.ID
+			}
+		}
+		if err == nil {
+			var msg *store.Message
+			if msg, err = store.First[store.Message](tx, store.Where{}, "id"); err == nil {
+				said = msg.ID
+			}
+		}
+		return err
+	}))
+	for name, change := range map[string]func(*store.Tx) error{
+		"a signed spec's title": func(tx *store.Tx) error { return store.Set[store.Spec](tx, signed, store.Fields{"title": "x"}) },
+		"a requirement added to a signed spec": func(tx *store.Tx) error {
+			return store.Add(tx, &store.Requirement{SpecID: signed, Number: 9, Text: "x"})
+		},
+		"a requirement": func(tx *store.Tx) error {
+			_, err := store.SetWhere[store.Requirement](tx, store.Where{"spec_id": signed}, store.Fields{"text": "x"})
+			return err
+		},
+		"a message": func(tx *store.Tx) error { return store.Set[store.Message](tx, said, store.Fields{"body": "x"}) },
+	} {
+		if err := r.db.Write(ctx, "x", change); err == nil {
+			t.Errorf("allowed to change %s", name)
 		}
 	}
 	if err := r.Say(ctx, "p", "wait"); code(err) != "not_found" {
@@ -296,7 +322,7 @@ func TestChangeWorkInProgress(t *testing.T) {
 		t.Fatalf("%+v", r.goals())
 	}
 	r.finish(w, piece)
-	if d, _ = r.Piece(ctx, piece); d.State != m.Accepted || !strings.Contains(string(d.Solution), `"1000": "M"`) {
+	if d, _ = r.Piece(ctx, piece); d.State != m.Accepted || !maps(d.Solution, "1000", "M") {
 		t.Fatalf("%s %s", d.State, d.Solution)
 	}
 }
@@ -481,7 +507,13 @@ func TestChangeAfterTheAudit(t *testing.T) {
 	}
 	r.finish(w, piece)
 	d, _ := r.Piece(ctx, piece)
-	if d.State != m.Accepted || len(d.Failed) != 0 || !strings.Contains(string(d.Solution), `"50": "l"`) {
+	if d.State != m.Accepted || len(d.Failed) != 0 || !maps(d.Solution, "50", "l") {
 		t.Fatalf("%s %v %s", d.State, d.Failed, d.Solution)
 	}
+}
+
+// maps reports whether a toy solution maps this input to this output.
+func maps(solution []byte, input, output string) bool {
+	var s struct{ Table map[string]string }
+	return json.Unmarshal(solution, &s) == nil && s.Table[input] == output
 }

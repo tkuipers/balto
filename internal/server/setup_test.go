@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"balto/internal/store"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -15,13 +16,12 @@ import (
 	"time"
 
 	"balto/internal/kind"
-	"github.com/jackc/pgx/v5"
 
 	"balto/internal/engine"
 	m "balto/internal/machine"
-	"balto/internal/pgtest"
 	"balto/internal/repo"
 	"balto/internal/server"
+	"balto/internal/testkit"
 	"balto/internal/toy"
 )
 
@@ -151,7 +151,7 @@ type codeRig struct {
 
 func newCodeRig(t *testing.T) *codeRig {
 	together(t)
-	db, _ := pgtest.DB(t)
+	db := testkit.DB(t)
 	c := &codeRig{rig: &rig{T: t, db: db, clock: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)}, dir: t.TempDir()}
 	c.k = &standIn{repos: &repo.Store{Dir: filepath.Join(t.TempDir(), "repos")}, inputs: map[string]string{}, dir: c.dir}
 	c.Server = server.New(db, server.Config{Now: func() time.Time { return c.clock }, Repos: c.k.repos, Kinds: map[string]kind.Kind{"code": c.k}})
@@ -292,12 +292,12 @@ func TestSetupFinalCheck(t *testing.T) {
 	setup := c.setups()[0].Piece
 	c.jobs() // the code is checked
 	c.jobs() // the recipe is handed in, and is not proved yet
-	c.ok(c.db.Tx(ctx, "proved?", func(tx pgx.Tx) error {
-		p, err := engine.Lock(ctx, tx, setup, true)
+	c.ok(c.db.Write(ctx, "proved?", func(tx *store.Tx) error {
+		p, err := engine.Lock(tx, setup)
 		if err != nil {
 			return err
 		}
-		return engine.Apply(ctx, tx, p, engine.Change{Event: m.Event{Kind: m.RecipeProved}}, c.clock)
+		return engine.Apply(tx, p, engine.Change{Event: m.Event{Kind: m.RecipeProved}}, c.clock)
 	}))
 	d := c.piece(setup)
 	if d.State != m.Stuck || !strings.Contains(d.History[len(d.History)-1].Reason, "has not proved the recipe") {

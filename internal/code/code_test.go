@@ -11,7 +11,7 @@ import (
 
 	"balto/internal/box"
 	"balto/internal/kind"
-	"balto/internal/pgtest"
+	"balto/internal/testkit"
 )
 
 // A project in shell, with its own small test runner.
@@ -90,7 +90,7 @@ func TestFill(t *testing.T) {
 
 // Only a recipe that the server has seen work is trusted.
 func TestProve(t *testing.T) {
-	pgtest.NeedsDocker(t)
+	testkit.NeedsDocker(t)
 	t.Parallel()
 	owner := "code-test-" + strings.ToLower(t.Name())
 	t.Cleanup(func() { box.Clean(context.Background(), owner) })
@@ -131,7 +131,7 @@ func TestProve(t *testing.T) {
 
 // Tests that make every test pass are found out, whoever wrote them.
 func TestRigged(t *testing.T) {
-	pgtest.NeedsDocker(t)
+	testkit.NeedsDocker(t)
 	t.Parallel()
 	owner := "code-test-" + strings.ToLower(t.Name())
 	t.Cleanup(func() { box.Clean(context.Background(), owner) })
@@ -155,7 +155,7 @@ func TestRigged(t *testing.T) {
 
 // A proved recipe that no longer builds says so, so that it is worked out again.
 func TestRecipeStopsWorking(t *testing.T) {
-	pgtest.NeedsDocker(t)
+	testkit.NeedsDocker(t)
 	t.Parallel()
 	r, _ := ParseRecipe(recipe(func(r map[string]any) { r["dockerfile"] = "FROM busybox:1.37\nRUN exit 3\n" }))
 	k := &Kind{Owner: "code-test-" + strings.ToLower(t.Name())}

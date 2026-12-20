@@ -8,7 +8,7 @@ Status: stage 2a, with splitting, on any project. Real agents plan, build, test 
 
 ## Give it work
 
-Needs Go 1.26, Docker, and Claude Code, logged in to your subscription. Balto keeps its own Postgres in a container called `balto-postgres`, or uses the one in `BALTO_DATABASE_URL`.
+Needs Go 1.26, Docker, and Claude Code, logged in to your subscription. Balto keeps its state in one SQLite file, `~/.local/share/balto/balto.db`. There is no database to install; Docker is only for the containers that agents and tests run in.
 
 ```
 docker compose up --build      # leave this running
@@ -76,7 +76,7 @@ Then sign it off, and watch. Plan something for the same project again to add to
 ## Tests
 
 ```
-go test ./...                                          # for every change: under 20 seconds; needs Docker
+go test ./...                                          # for every change: under 20 seconds; the sandbox tests need Docker
 BALTO_THOROUGH=1 go test -p 2 ./...                    # before a release: whole runs in real containers, and every slow sweep
 go test -race -p 4 ./...                               # the quick ones again, looking for races
 BALTO_RANDOM_RUNS=10000 go test -parallel 24 -timeout 90m -run TestRandomRuns ./internal/server
@@ -87,7 +87,7 @@ BALTO_RANDOM_SEED=123 go test -run TestRandomRuns ./internal/server   # repeat o
 
 | Path | What |
 |---|---|
-| `cmd/balto`, `internal/` | The code. `internal/machine` decides what happens to a piece, `internal/engine` is the only thing that stores it, `internal/tui` is the screen |
+| `cmd/balto`, `internal/` | The code. `internal/machine` decides what happens to a piece, `internal/engine` is the only thing that changes it, `internal/store` is the only package that reads or writes the database, `internal/tui` is the screen |
 | `compose.yaml`, `docker/` | The server and a worker in containers |
 | `examples/` | Files for trying it out |
 | `docs/design.md` | The design, to read and approve. Git keeps its history; there are no draft copies |

@@ -6,14 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
-
-	"github.com/jackc/pgx/v5"
 
 	"balto/internal/engine"
 	"balto/internal/kind"
 	m "balto/internal/machine"
+	"balto/internal/store"
 )
 
 // Answer is what every tool call returns.
@@ -74,10 +74,10 @@ func decode(args json.RawMessage, v any) *Error {
 	return nil
 }
 
-// call is one tool call, made while the piece is locked.
+// call is one tool call, made in one writing transaction.
 type call struct {
 	s      *Server
-	tx     pgx.Tx
+	tx     *store.Tx
 	p      *engine.Piece
 	a      *attempt
 	recipe json.RawMessage // how the project is built and tested, as last proved
@@ -90,28 +90,23 @@ func (s *Server) Tool(ctx context.Context, session, token, callID, tool string, 
 		return Answer{}, refuse("bad_request", "a tool call needs a call id")
 	}
 	var ans Answer
-	err := s.db.Tx(ctx, "tool "+tool, func(tx pgx.Tx) error {
+	err := s.db.Write(ctx, "tool "+tool, func(tx *store.Tx) error {
 		ans = Answer{}
-		a, err := s.authorize(ctx, tx, session, token)
+		a, err := s.authorize(tx, session, token)
 		if err != nil {
 			return err
 		}
-		// These can hand work to the swarm, or change what the project trusts, which changes other pieces of the project.
-		p, err := engine.Lock(ctx, tx, a.Piece, a.Key.Duty == m.CheckSpec || a.Key.Duty == m.CheckChanges || a.Key.Duty == m.Vet)
+		p, err := engine.Lock(tx, a.Piece)
 		if err != nil {
-			return err
-		}
-		if a, err = loadAttempt(ctx, tx, "id", a.ID); err != nil {
 			return err
 		}
 		if a.Outcome != nil && *a.Outcome != "done" {
 			return refuse(CodeRevoked, "this job was taken away")
 		}
-		var stored []byte
-		err = tx.QueryRow(ctx, "select answer from tool_calls where attempt_id = $1 and call_id = $2", a.ID, callID).Scan(&stored)
+		stored, err := store.First[store.ToolCall](tx, store.Where{"attempt_id": a.ID, "call_id": callID})
 		if err == nil {
-			return json.Unmarshal(stored, &ans)
-		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return json.Unmarshal(stored.Answer, &ans)
+		} else if !errors.Is(err, store.ErrNotFound) {
 			return err
 		}
 		if a.Outcome != nil {
@@ -119,7 +114,7 @@ func (s *Server) Tool(ctx context.Context, session, token, callID, tool string, 
 		}
 
 		var result any
-		err = pgx.BeginFunc(ctx, tx, func(sub pgx.Tx) (err error) {
+		err = tx.Nested(func(sub *store.Tx) (err error) {
 			result, err = (&call{s: s, tx: sub, p: p, a: a}).run(ctx, tool, args)
 			return err
 		})
@@ -138,8 +133,7 @@ func (s *Server) Tool(ctx context.Context, session, token, callID, tool string, 
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, "insert into tool_calls values ($1, $2, $3, $4, $5)", a.ID, callID, tool, b, s.now())
-		return err
+		return store.Add(tx, &store.ToolCall{AttemptID: a.ID, CallID: callID, Tool: tool, Answer: b, At: s.now()})
 	})
 	return ans, err
 }
@@ -155,7 +149,7 @@ func (c *call) run(ctx context.Context, tool string, args json.RawMessage) (any,
 		args = json.RawMessage("{}")
 	}
 	var err error
-	if c.recipe, err = recipeOf(ctx, c.tx, c.p.ProjectID); err != nil {
+	if c.recipe, err = store.Recipe(c.tx, c.p.ProjectID); err != nil {
 		return nil, err
 	}
 	switch tool {
@@ -208,7 +202,7 @@ func (c *call) run(ctx context.Context, tool string, args json.RawMessage) (any,
 }
 
 func (c *call) apply(ctx context.Context, kind m.Kind, artifact int64, reason string) error {
-	return engine.Apply(ctx, c.tx, c.p, engine.Change{Event: m.Event{Kind: kind, Job: c.a.Key}, Artifact: artifact,
+	return engine.Apply(c.tx, c.p, engine.Change{Event: m.Event{Kind: kind, Job: c.a.Key}, Artifact: artifact,
 		Attempt: c.a.ID, Reason: reason}, c.s.now())
 }
 
@@ -245,13 +239,7 @@ type TestCase struct {
 }
 
 // OwnTest is one of an auditor's own tests, and how it went.
-type OwnTest struct {
-	ID      int64  `json:"id"`
-	Usable  bool   `json:"usable"` // false if it gives different results when repeated
-	Passed  bool   `json:"passed"`
-	Failure string `json:"failure,omitempty"`
-	Got     string `json:"got,omitempty"`
-}
+type OwnTest = store.OwnTest
 
 type Objection struct {
 	ID   int64  `json:"id"`
@@ -299,16 +287,43 @@ type PieceView struct {
 	Changes  *ChangeList `json:"changes,omitempty"`
 }
 
-func (s *Server) spec(ctx context.Context, tx pgx.Tx, id int64) (sp Spec, err error) {
-	if err = tx.QueryRow(ctx, "select title, out_of_scope, assumptions from specs where id = $1", id).Scan(&sp.Title, &sp.OutOfScope, &sp.Assumptions); err != nil {
-		return
-	}
-	rows, err := tx.Query(ctx, "select number, text, judged from requirements where spec_id = $1 order by number", id)
+func (s *Server) spec(ctx context.Context, tx *store.Tx, id int64) (sp Spec, err error) {
+	row, err := store.Get[store.Spec](tx, id)
 	if err != nil {
 		return
 	}
-	sp.Requirements, err = pgx.CollectRows(rows, pgx.RowToStructByPos[Requirement])
+	sp.Title, sp.OutOfScope, sp.Assumptions = row.Title, row.OutOfScope, []string(row.Assumptions)
+	reqs, err := store.Find[store.Requirement](tx, store.Where{"spec_id": id}, "number")
+	sp.Requirements = []Requirement{}
+	for _, r := range reqs {
+		sp.Requirements = append(sp.Requirements, Requirement{Number: r.Number, Text: r.Text, Judged: r.Judged})
+	}
 	return
+}
+
+// testCase is what an agent sees of a test.
+func testCase(t store.Test) TestCase {
+	return TestCase{ID: t.ID, Kind: t.Kind, Requirement: t.Requirement, Body: t.Body, Passes: t.AlreadyPasses}
+}
+
+func testCases(ts []store.Test, err error) ([]TestCase, error) {
+	out := []TestCase{}
+	for _, t := range ts {
+		out = append(out, testCase(t))
+	}
+	return out, err
+}
+
+// solution returns a result's solution.
+func solution(tx *store.Tx, id *int64) (json.RawMessage, error) {
+	if id == nil {
+		return nil, store.ErrNotFound
+	}
+	r, err := store.Get[store.Result](tx, *id)
+	if err != nil {
+		return nil, err
+	}
+	return r.Solution, nil
 }
 
 func (c *call) getPiece(ctx context.Context) (v PieceView, err error) {
@@ -327,10 +342,11 @@ func (c *call) getPiece(ctx context.Context) (v PieceView, err error) {
 	}
 	var plan Plan
 	if c.p.PlanID != nil {
-		if err = c.tx.QueryRow(ctx, "select interface, approach, constraints from plans where id = $1", c.p.PlanID).
-			Scan(&plan.Interface, &plan.Approach, &plan.Constraints); err != nil {
+		var l *store.Plan
+		if l, err = store.Get[store.Plan](c.tx, *c.p.PlanID); err != nil {
 			return
 		}
+		plan = Plan{Interface: l.Interface, Approach: l.Approach, Constraints: l.Constraints}
 	}
 	duty := c.a.Key.Duty
 	if duty != m.Design {
@@ -341,14 +357,14 @@ func (c *call) getPiece(ctx context.Context) (v PieceView, err error) {
 		v.Guidance = c.p.Guidance
 	}
 	v.Finishing = c.p.Finishing
-	if v.After, err = pieceInfo(ctx, c.tx, "p.id in (select after_id from piece_after where piece_id = $1)", c.p.ID); err != nil {
+	if v.After, err = store.PiecesBefore(c.tx, c.p.ID); err != nil {
 		return
 	}
 	if (duty == m.Design || duty == m.PlanReview) && c.p.Finishing {
 		if v.Split, err = lastSplit(ctx, c.tx, c.p.ID); err != nil {
 			return
 		}
-		if v.Pieces, err = pieceInfo(ctx, c.tx, "p.parent_id = $1 and p.state <> 'withdrawn'", c.p.ID); err != nil {
+		if v.Pieces, err = store.PiecesOf(c.tx, c.p.ID); err != nil {
 			return
 		}
 	}
@@ -364,7 +380,7 @@ func (c *call) getPiece(ctx context.Context) (v PieceView, err error) {
 	case m.Tests, m.WrongAnswers, m.Audit:
 		v.Interface = plan.Interface
 		if duty == m.WrongAnswers && c.p.ResultID != nil { // a late breaker works on the solution
-			if err = c.tx.QueryRow(ctx, "select solution from results where id = $1", c.p.ResultID).Scan(&v.Solution); err != nil {
+			if v.Solution, err = solution(c.tx, c.p.ResultID); err != nil {
 				return
 			}
 		}
@@ -375,20 +391,16 @@ func (c *call) getPiece(ctx context.Context) (v PieceView, err error) {
 		}
 	case m.Ruling:
 		v.Interface = plan.Interface
-		if err = c.tx.QueryRow(ctx, "select solution from results where id = $1", c.p.ResultID).Scan(&v.Solution); err != nil {
+		if v.Solution, err = solution(c.tx, c.p.ResultID); err != nil {
 			return
 		}
-		var rows pgx.Rows
-		if rows, err = c.tx.Query(ctx, "select id, kind, requirement, body, already_passes from tests where piece_id = $1 and questioned order by id", c.p.ID); err != nil {
-			return
-		}
-		if v.Tests, err = pgx.CollectRows(rows, pgx.RowToStructByPos[TestCase]); err != nil {
+		if v.Tests, err = testCases(store.Find[store.Test](c.tx, store.Where{"piece_id": c.p.ID, "questioned": true}, "id")); err != nil {
 			return
 		}
 	case m.Judge:
 		v.Interface, v.Judge = plan.Interface, m.JudgeRequirement(c.a.Key.Slot)
 		if c.p.Work != "toy" {
-			if err = c.tx.QueryRow(ctx, "select solution from results where id = $1", c.p.ResultID).Scan(&v.Solution); err != nil {
+			if v.Solution, err = solution(c.tx, c.p.ResultID); err != nil {
 				return
 			}
 		}
@@ -398,38 +410,43 @@ func (c *call) getPiece(ctx context.Context) (v PieceView, err error) {
 			return
 		}
 		// The last attempt, so that impl can mend it instead of starting over.
-		err = c.tx.QueryRow(ctx, "select solution from results where piece_id = $1 order by id desc limit 1", c.p.ID).Scan(&v.Solution)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		var last *store.Result
+		if last, err = store.First[store.Result](c.tx, store.Where{"piece_id": c.p.ID}, "id desc"); err == nil {
+			v.Solution = last.Solution
+		} else if !errors.Is(err, store.ErrNotFound) {
 			return
 		}
+		err = nil
 	case m.Describe, m.CheckDescription:
 		v.Interface = plan.Interface
-		if err = c.tx.QueryRow(ctx, "select solution from results where id = $1", c.p.ResultID).Scan(&v.Solution); err != nil {
+		if v.Solution, err = solution(c.tx, c.p.ResultID); err != nil {
 			return
 		}
-		var rows pgx.Rows
-		if rows, err = c.tx.Query(ctx, "select requirement, count(*) from ("+engine.ActiveTests+") t group by 1 order by 1", c.p.ID); err != nil {
+		var active []store.Test
+		if active, err = store.ActiveTests(c.tx, c.p.ID); err != nil {
 			return
 		}
-		if v.TestCounts, err = pgx.CollectRows(rows, pgx.RowToStructByPos[TestCount]); err != nil {
-			return
+		count := map[int]int{}
+		for _, t := range active {
+			count[t.Requirement]++
+		}
+		for _, r := range slices.Sorted(maps.Keys(count)) {
+			v.TestCounts = append(v.TestCounts, TestCount{Requirement: r, Passed: count[r]})
 		}
 		if duty == m.CheckDescription {
-			v.Description = &Description{}
-			if err = c.tx.QueryRow(ctx, "select summary, body from descriptions where id = $1", c.p.DescID).
-				Scan(&v.Description.Summary, &v.Description.Body); err != nil {
+			if c.p.DescID == nil {
+				return v, store.ErrNotFound
+			}
+			var d *store.Description
+			if d, err = store.Get[store.Description](c.tx, *c.p.DescID); err != nil {
 				return
 			}
+			v.Description = &Description{Summary: d.Summary, Body: d.Body}
 		}
 	}
 	// A maker sees why its own role's earlier work was sent back, and nobody else's.
 	if _, checks := m.MakerOf(duty); !checks {
-		var rows pgx.Rows
-		if rows, err = c.tx.Query(ctx, `select reason from transitions where piece_id = $1 and charged = $2 and reason <> '' order by id`,
-			c.p.ID, duty.Role()); err != nil {
-			return
-		}
-		v.Failures, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		v.Failures, err = store.Reasons(c.tx, c.p.ID, string(duty.Role()))
 		return
 	}
 	return v, nil
@@ -437,13 +454,7 @@ func (c *call) getPiece(ctx context.Context) (v PieceView, err error) {
 
 // examples returns QA's example tests, including those of a QA job that has not finished yet.
 func (c *call) examples(ctx context.Context) ([]TestCase, error) {
-	rows, err := c.tx.Query(ctx, `select t.id, t.kind, t.requirement, t.body, t.already_passes from tests t join pieces p on p.id = t.piece_id
-		where p.id = $1 and t.kind = 'example' and t.fair is not false and t.attempt_id = coalesce(p.tests_attempt,
-			(select id from attempts where piece_id = p.id and duty = 'tests' and ended_at is null)) order by t.id`, c.p.ID)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[TestCase])
+	return testCases(store.Examples(c.tx, c.p.ID))
 }
 
 type SolutionView struct {
@@ -459,15 +470,18 @@ func (c *call) getSolution(ctx context.Context) (v SolutionView, err error) {
 	if c.a.Key.Duty == m.Audit && !c.a.BlindLocked {
 		return v, refuse("blind_tests_first", "submit your blind tests first; they are locked before you see the solution")
 	}
-	if err = c.tx.QueryRow(ctx, `select l.interface, l.approach, l.constraints, r.solution from plans l, results r where l.id = $1 and r.id = $2`,
-		c.p.PlanID, c.p.ResultID).Scan(&v.Plan.Interface, &v.Plan.Approach, &v.Plan.Constraints, &v.Solution); err != nil {
-		return
+	if c.p.PlanID == nil {
+		return v, store.ErrNotFound
 	}
-	rows, err := c.tx.Query(ctx, "select id, kind, requirement, body, already_passes from ("+engine.ActiveTests+") t order by id", c.p.ID)
+	l, err := store.Get[store.Plan](c.tx, *c.p.PlanID)
 	if err != nil {
 		return
 	}
-	if v.Tests, err = pgx.CollectRows(rows, pgx.RowToStructByPos[TestCase]); err != nil {
+	v.Plan = Plan{Interface: l.Interface, Approach: l.Approach, Constraints: l.Constraints}
+	if v.Solution, err = solution(c.tx, c.p.ResultID); err != nil {
+		return
+	}
+	if v.Tests, err = testCases(store.ActiveTests(c.tx, c.p.ID)); err != nil {
 		return
 	}
 	if v.Objections, err = c.openObjections(ctx); err != nil {
@@ -482,30 +496,22 @@ func (c *call) getSolution(ctx context.Context) (v SolutionView, err error) {
 	return
 }
 
-func (c *call) running(ctx context.Context) (yes bool, err error) {
-	err = c.tx.QueryRow(ctx, "select exists (select from test_runs where piece_id = $1 and purpose = 'audit' and status in ('queued', 'running'))",
-		c.p.ID).Scan(&yes)
-	return
+func (c *call) running(ctx context.Context) (bool, error) {
+	return store.Exists[store.TestRun](c.tx, store.Where{"piece_id": c.p.ID, "purpose": "audit", "status": []string{"queued", "running"}})
 }
 
 // ownTests returns how an audit's own tests went on the current result.
 func (c *call) ownTests(ctx context.Context, attempt int64) ([]OwnTest, error) {
-	rows, err := c.tx.Query(ctx, `select t.id, t.valid, coalesce(o.passed, false), coalesce(o.failure, ''), coalesce(o.got, '') from tests t
-		left join test_results o on o.test_id = t.id and o.run_id = (select max(r.id) from test_runs r join test_results x on x.run_id = r.id
-			where x.test_id = t.id and r.result_id = $2)
-		where t.attempt_id = $1 and t.valid is not null order by t.id`, attempt, c.p.ResultID)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[OwnTest])
+	return store.OwnTests(c.tx, attempt, c.p.ResultID)
 }
 
 func (c *call) openObjections(ctx context.Context) ([]Objection, error) {
-	rows, err := c.tx.Query(ctx, "select id, body from objections where piece_id = $1 and closed_by is null order by id", c.p.ID)
-	if err != nil {
-		return nil, err
+	rows, err := store.Find[store.Objection](c.tx, store.Where{"piece_id": c.p.ID, "closed_by": nil}, "id")
+	out := []Objection{}
+	for _, o := range rows {
+		out = append(out, Objection{ID: o.ID, Text: o.Body})
 	}
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[Objection])
+	return out, err
 }
 
 type ExampleResult struct {
@@ -515,7 +521,7 @@ type ExampleResult struct {
 	Got     string `json:"got"`
 }
 
-// runExamples runs toy work while the piece is locked, which is fine because it
+// runExamples runs toy work while the write lock is held, which is fine because it
 // takes no time. Real work in stage 2 must not.
 func (c *call) runExamples(ctx context.Context, args json.RawMessage) (any, error) {
 	var in struct {
@@ -556,15 +562,6 @@ func (c *call) ground() kind.Ground {
 	return kind.Ground{Project: c.p.ProjectID, Base: c.p.Base, Empty: c.p.Stub, Recipe: c.recipe}
 }
 
-// recipeOf returns the recipe that a project was last proved to work with, if any.
-func recipeOf(ctx context.Context, tx pgx.Tx, project int64) (recipe json.RawMessage, err error) {
-	err = tx.QueryRow(ctx, "select r.solution from projects j join results r on r.id = j.recipe_id where j.id = $1", project).Scan(&recipe)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	return
-}
-
 func (c *call) submitPlan(ctx context.Context, args json.RawMessage) (any, error) {
 	var in Plan
 	if e := decode(args, &in); e != nil {
@@ -573,10 +570,11 @@ func (c *call) submitPlan(ctx context.Context, args json.RawMessage) (any, error
 	if c.p.Work == "toy" && in.Patch != "" {
 		return nil, refuse("bad_arguments", "a toy has no code")
 	} else if c.p.Work != "toy" {
-		if err := c.tx.QueryRow(ctx, "select base from attempts where id = $1", c.a.ID).Scan(&c.p.Base); err != nil {
+		mine, err := store.Get[store.Attempt](c.tx, c.a.ID)
+		if err != nil {
 			return nil, err
 		}
-		c.p.Stub = in.Patch
+		c.p.Base, c.p.Stub = mine.Base, in.Patch
 		k, err := c.s.kind(c.p.Work)
 		if err != nil {
 			return nil, err
@@ -591,12 +589,11 @@ func (c *call) submitPlan(ctx context.Context, args json.RawMessage) (any, error
 	if e := tooLong("the plan", in.Interface+" "+in.Approach+" "+in.Constraints, planWords); e != nil {
 		return nil, e
 	}
-	var id int64
-	if err := c.tx.QueryRow(ctx, "insert into plans (piece_id, attempt_id, interface, approach, constraints, patch) values ($1, $2, $3, $4, $5, $6) returning id",
-		c.p.ID, c.a.ID, in.Interface, in.Approach, in.Constraints, in.Patch).Scan(&id); err != nil {
+	l := store.Plan{PieceID: c.p.ID, AttemptID: c.a.ID, Interface: in.Interface, Approach: in.Approach, Constraints: in.Constraints, Patch: in.Patch}
+	if err := store.Add(c.tx, &l); err != nil {
 		return nil, err
 	}
-	return none{}, c.apply(ctx, m.PlanSubmitted, id, "")
+	return none{}, c.apply(ctx, m.PlanSubmitted, l.ID, "")
 }
 
 // tested returns the numbers of the requirements that code can test, and of all of them.
@@ -660,25 +657,27 @@ func (c *call) submitTests(ctx context.Context, args json.RawMessage) (any, erro
 		if audit {
 			result = c.p.ResultID
 		}
-		var id int64
-		if err := c.tx.QueryRow(ctx, "insert into tests (piece_id, attempt_id, kind, requirement, body, result_id, already_passes) values ($1, $2, $3, $4, $5, $6, $7) returning id",
-			c.p.ID, c.a.ID, t.Kind, t.Requirement, t.Body, result, t.Passes).Scan(&id); err != nil {
+		row := store.Test{PieceID: c.p.ID, AttemptID: c.a.ID, Kind: t.Kind, Requirement: t.Requirement, Body: t.Body, ResultID: result, AlreadyPasses: t.Passes}
+		if err := store.Add(c.tx, &row); err != nil {
 			return nil, err
 		}
-		added = append(added, id)
+		added = append(added, row.ID)
 	}
 	if audit {
 		if kind == "blind" {
 			if r := missing(tested, covered); r != 0 {
 				return nil, refuse("not_covered", "the blind tests must cover every tested requirement; %d has none", r)
 			}
-			if _, err := c.tx.Exec(ctx, "update attempts set blind_locked = true where id = $1", c.a.ID); err != nil {
+			if err := store.Set[store.Attempt](c.tx, c.a.ID, store.Fields{"blind_locked": true}); err != nil {
 				return nil, err
 			}
 		}
 		if len(added) > 0 {
-			if _, err := c.tx.Exec(ctx, `insert into test_runs (piece_id, purpose, result_id, attempt_id, tests_attempt, created_at)
-				values ($1, 'audit', $2, $3, $4, $5)`, c.p.ID, c.p.ResultID, c.a.ID, c.p.TestsAttempt, c.s.now()); err != nil {
+			if c.p.ResultID == nil {
+				return nil, refuse("no_result", "there is no result to test")
+			}
+			if err := store.Add(c.tx, &store.TestRun{PieceID: c.p.ID, Purpose: "audit", ResultID: *c.p.ResultID, AttemptID: &c.a.ID,
+				TestsAttempt: c.p.TestsAttempt, Status: "queued", CreatedAt: c.s.now()}); err != nil {
 				return nil, err
 			}
 		}
@@ -687,16 +686,12 @@ func (c *call) submitTests(ctx context.Context, args json.RawMessage) (any, erro
 	if !in.Done {
 		return map[string]any{"tests": added}, nil
 	}
-	rows, err := c.tx.Query(ctx, "select distinct requirement from tests where attempt_id = $1", c.a.ID)
+	mine, err := store.Find[store.Test](c.tx, store.Where{"attempt_id": c.a.ID})
 	if err != nil {
 		return nil, err
 	}
-	mine, err := pgx.CollectRows(rows, pgx.RowTo[int])
-	if err != nil {
-		return nil, err
-	}
-	for _, r := range mine {
-		covered[r] = true
+	for _, t := range mine {
+		covered[t.Requirement] = true
 	}
 	if r := missing(tested, covered); r != 0 {
 		return nil, refuse("not_covered", "requirement %d has no test", r)
@@ -740,8 +735,7 @@ func (c *call) submitWrongAnswers(ctx context.Context, args json.RawMessage) (an
 			return nil, refuse("bad_arguments", "answer %d: %v", i+1, err)
 		}
 		covered[a.Requirement] = true
-		if _, err := c.tx.Exec(ctx, "insert into wrong_answers (piece_id, attempt_id, requirement, solution) values ($1, $2, $3, $4)",
-			c.p.ID, c.a.ID, a.Requirement, a.Solution); err != nil {
+		if err := store.Add(c.tx, &store.WrongAnswer{PieceID: c.p.ID, AttemptID: c.a.ID, Requirement: a.Requirement, Solution: a.Solution}); err != nil {
 			return nil, err
 		}
 	}
@@ -765,12 +759,11 @@ func (c *call) submitResult(ctx context.Context, args json.RawMessage) (any, err
 	if err := k.CheckSolution(ctx, c.ground(), in.Solution); err != nil {
 		return nil, refuse("bad_arguments", "%v", err)
 	}
-	var id int64
-	if err := c.tx.QueryRow(ctx, "insert into results (piece_id, attempt_id, solution, created_at) values ($1, $2, $3, $4) returning id",
-		c.p.ID, c.a.ID, in.Solution, c.s.now()).Scan(&id); err != nil {
+	r := store.Result{PieceID: c.p.ID, AttemptID: c.a.ID, Solution: in.Solution, CreatedAt: c.s.now()}
+	if err := store.Add(c.tx, &r); err != nil {
 		return nil, err
 	}
-	return none{}, c.apply(ctx, m.ResultSubmitted, id, "")
+	return none{}, c.apply(ctx, m.ResultSubmitted, r.ID, "")
 }
 
 func (c *call) submitDescription(ctx context.Context, args json.RawMessage) (any, error) {
@@ -787,12 +780,14 @@ func (c *call) submitDescription(ctx context.Context, args json.RawMessage) (any
 	if e := tooLong("the description", in.Body, descriptionWords); e != nil {
 		return nil, e
 	}
-	var id int64
-	if err := c.tx.QueryRow(ctx, "insert into descriptions (piece_id, result_id, attempt_id, summary, body) values ($1, $2, $3, $4, $5) returning id",
-		c.p.ID, c.p.ResultID, c.a.ID, in.Summary, in.Body).Scan(&id); err != nil {
+	if c.p.ResultID == nil {
+		return nil, refuse("no_result", "there is no result to describe")
+	}
+	d := store.Description{PieceID: c.p.ID, ResultID: *c.p.ResultID, AttemptID: c.a.ID, Summary: in.Summary, Body: in.Body}
+	if err := store.Add(c.tx, &d); err != nil {
 		return nil, err
 	}
-	return none{}, c.apply(ctx, m.DescSubmitted, id, "")
+	return none{}, c.apply(ctx, m.DescSubmitted, d.ID, "")
 }
 
 func (c *call) reportMismatch(ctx context.Context, args json.RawMessage) (any, error) {
@@ -872,13 +867,14 @@ func (c *call) submitVerdict(ctx context.Context, args json.RawMessage) (any, er
 	if closes == nil {
 		closes = []Closing{}
 	}
-	if _, err := c.tx.Exec(ctx, `insert into verdicts (piece_id, attempt_id, duty, slot, passed, plan_id, result_id, description_id, evidence, reason, independence, closes)
-		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`, c.p.ID, c.a.ID, duty, c.a.Key.Slot, in.Pass, plan, result, desc,
-		evidence, in.Reason, c.a.Independence, closes); err != nil {
+	ev, _ := json.Marshal(evidence)
+	cl, _ := json.Marshal(closes)
+	if err := store.Add(c.tx, &store.Verdict{PieceID: c.p.ID, AttemptID: c.a.ID, Duty: string(duty), Slot: c.a.Key.Slot, Passed: in.Pass,
+		PlanID: plan, ResultID: result, DescriptionID: desc, Evidence: ev, Closes: cl, Reason: in.Reason, Independence: c.a.Independence}); err != nil {
 		return nil, err
 	}
 	for _, o := range in.Objections {
-		if _, err := c.tx.Exec(ctx, "insert into objections (piece_id, raised_by, body) values ($1, $2, $3)", c.p.ID, c.a.ID, o); err != nil {
+		if err := store.Add(c.tx, &store.Objection{PieceID: c.p.ID, RaisedBy: c.a.ID, Body: o}); err != nil {
 			return nil, err
 		}
 	}
@@ -901,7 +897,7 @@ func (c *call) submitVerdict(ctx context.Context, args json.RawMessage) (any, er
 			if err := c.makePieces(ctx, sp); err != nil {
 				return nil, err
 			}
-			return none{}, engine.Apply(ctx, c.tx, c.p, engine.Change{Event: m.Event{Kind: m.PlanApproved, Split: true}, Attempt: c.a.ID, Reason: in.Reason}, c.s.now())
+			return none{}, engine.Apply(c.tx, c.p, engine.Change{Event: m.Event{Kind: m.PlanApproved, Split: true}, Attempt: c.a.ID, Reason: in.Reason}, c.s.now())
 		}
 	}
 	if in.Pass {
@@ -969,11 +965,8 @@ func (c *call) checkAudit(ctx context.Context, in Verdict) error {
 			continue
 		}
 		for _, id := range e.Tests {
-			var good bool
-			if err := c.tx.QueryRow(ctx, "select exists (select from (select * from tests where attempt_id = $5 and valid union all "+engine.ActiveTests+`) t
-				join test_results o on o.test_id = t.id and o.passed
-				join test_runs r on r.id = o.run_id and r.result_id = $2 where t.id = $3 and t.requirement = $4)`,
-				c.p.ID, c.p.ResultID, id, e.Requirement, c.a.ID).Scan(&good); err != nil {
+			good, err := store.Proves(c.tx, c.p.ID, c.p.ResultID, id, e.Requirement, c.a.ID)
+			if err != nil {
 				return err
 			}
 			if !good {

@@ -5,22 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
-	"time"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"balto/internal/engine"
 	m "balto/internal/machine"
 	"balto/internal/repo"
+	"balto/internal/store"
 )
 
 // The operator's actions. They are reachable only through the private socket.
 
-func taken(err error) bool {
-	var pg *pgconn.PgError
-	return errors.As(err, &pg) && pg.Code == "23505"
-}
+func taken(err error) bool { return store.IsConflict(err) }
 
 // CreateProject makes a project for toy work.
 func (s *Server) CreateProject(ctx context.Context, name string) (id int64, err error) {
@@ -52,15 +46,20 @@ func (s *Server) AddProject(ctx context.Context, q ProjectRequest) (id int64, er
 	if q.Budget < 0 {
 		return 0, refuse("bad_request", "a budget cannot be negative")
 	}
-	err = s.db.Tx(ctx, "create project", func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, "insert into projects (name, created_at, kind, repo, trunk, budget_usd) values ($1, $2, $3, $4, $5, nullif($6::float8, 0)) returning id",
-			name, s.now(), work, q.Repo, q.Trunk, q.Budget).Scan(&id)
+	err = s.db.Write(ctx, "create project", func(tx *store.Tx) error {
+		p := store.Project{Name: name, CreatedAt: s.now(), Kind: work, Repo: q.Repo, Trunk: q.Trunk}
+		if q.Budget != 0 {
+			p.BudgetUSD = &q.Budget
+		}
+		err := store.Add(tx, &p)
+		id = p.ID
+		return err
 	})
 	if err == nil && q.Repo != "" {
 		if err = s.cfg.Repos.Add(ctx, id, q.Repo, q.Trunk); err != nil {
 			bad := err
-			err = s.db.Tx(ctx, "drop project", func(tx pgx.Tx) error {
-				_, err := tx.Exec(ctx, "delete from projects where id = $1", id)
+			err = s.db.Write(ctx, "drop project", func(tx *store.Tx) error {
+				_, err := store.Delete[store.Project](tx, store.Where{"id": id})
 				return err
 			})
 			if err == nil {
@@ -68,7 +67,7 @@ func (s *Server) AddProject(ctx context.Context, q ProjectRequest) (id int64, er
 			}
 		} else if err = repo.Welcome(ctx, q.Repo); err == nil {
 			// Nothing of it is trusted yet.
-			err = s.db.Tx(ctx, "look", func(tx pgx.Tx) error { return s.look(ctx, tx, id, s.cfg.Repos.Head(id)) })
+			err = s.db.Write(ctx, "look", func(tx *store.Tx) error { return s.look(ctx, tx, id, s.cfg.Repos.Head(id)) })
 		}
 	}
 	if taken(err) {
@@ -82,9 +81,13 @@ func (s *Server) SetBudget(ctx context.Context, project string, usd float64) err
 	if usd < 0 {
 		return refuse("bad_request", "a budget cannot be negative")
 	}
-	return s.db.Tx(ctx, "set budget", func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, "update projects set budget_usd = nullif($2::float8, 0) where name = $1", project, usd)
-		if err == nil && tag.RowsAffected() == 0 {
+	return s.db.Write(ctx, "set budget", func(tx *store.Tx) error {
+		var budget *float64
+		if usd != 0 {
+			budget = &usd
+		}
+		n, err := store.SetWhere[store.Project](tx, store.Where{"name": project}, store.Fields{"budget_usd": budget})
+		if err == nil && n == 0 {
 			return refuse("not_found", "there is no project called %q", project)
 		}
 		return err
@@ -96,9 +99,8 @@ func (s *Server) AddWorker(ctx context.Context, name string) (token string, err 
 		return "", refuse("bad_request", "a worker needs a name")
 	}
 	token, h := newToken()
-	err = s.db.Tx(ctx, "add worker", func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, "insert into workers (name, token_hash, created_at) values ($1, $2, $3)", name, h, s.now())
-		return err
+	err = s.db.Write(ctx, "add worker", func(tx *store.Tx) error {
+		return store.Add(tx, &store.Worker{Name: name, TokenHash: h, CreatedAt: s.now()})
 	})
 	if taken(err) {
 		err = refuse("exists", "there is already a worker called %q", name)
@@ -112,15 +114,17 @@ func (s *Server) AddWorker(ctx context.Context, name string) (token string, err 
 // RevokeWorker cancels a worker's token. Its jobs go back in the queue and no attempt is used.
 func (s *Server) RevokeWorker(ctx context.Context, name string) error {
 	var live []int64
-	err := s.db.Tx(ctx, "revoke worker", func(tx pgx.Tx) error {
-		var id int64
-		err := tx.QueryRow(ctx, "update workers set revoked = true, free = 0 where name = $1 returning id", name).Scan(&id)
-		if errors.Is(err, pgx.ErrNoRows) {
+	err := s.db.Write(ctx, "revoke worker", func(tx *store.Tx) error {
+		w, err := store.First[store.Worker](tx, store.Where{"name": name})
+		if errors.Is(err, store.ErrNotFound) {
 			return refuse("not_found", "there is no worker called %q", name)
 		} else if err != nil {
 			return err
 		}
-		live, err = ids(ctx, tx, "select id from attempts where worker_id = $1 and ended_at is null order by id", id)
+		if err := store.Set[store.Worker](tx, w.ID, store.Fields{"revoked": true, "free": 0}); err != nil {
+			return err
+		}
+		live, err = store.LiveAttempts(tx, w.ID)
 		return err
 	})
 	if err != nil {
@@ -150,15 +154,19 @@ func (s *Server) StartRun(ctx context.Context, project string, spec Spec) (run, 
 	if e := tooLong("the spec", text, specWords); e != nil {
 		return 0, 0, e
 	}
-	err = s.db.Tx(ctx, "start run", func(tx pgx.Tx) error {
+	err = s.db.Write(ctx, "start run", func(tx *store.Tx) error {
 		now := s.now()
-		err := tx.QueryRow(ctx, "insert into runs (project_id, status, created_at) select id, 'active', $2 from projects where name = $1 returning id",
-			project, now).Scan(&run)
-		if errors.Is(err, pgx.ErrNoRows) {
+		j, err := store.First[store.Project](tx, store.Where{"name": project})
+		if errors.Is(err, store.ErrNotFound) {
 			return refuse("not_found", "there is no project called %q", project)
 		} else if err != nil {
 			return err
 		}
+		r := store.Run{ProjectID: j.ID, Status: "active", CreatedAt: now}
+		if err := store.Add(tx, &r); err != nil {
+			return err
+		}
+		run = r.ID
 		piece, err = s.newGoal(ctx, tx, run, spec, nil)
 		return err
 	})
@@ -168,20 +176,14 @@ func (s *Server) StartRun(ctx context.Context, project string, spec Spec) (run, 
 // SetRun pauses, resumes, stops or cancels a run.
 func (s *Server) SetRun(ctx context.Context, run int64, action string) error {
 	var live []int64
-	err := s.db.Tx(ctx, action+" run", func(tx pgx.Tx) error {
-		var status string
-		err := tx.QueryRow(ctx, "select project_id from runs where id = $1", run).Scan(new(int64))
-		if errors.Is(err, pgx.ErrNoRows) {
+	err := s.db.Write(ctx, action+" run", func(tx *store.Tx) error {
+		r, err := store.Get[store.Run](tx, run)
+		if errors.Is(err, store.ErrNotFound) {
 			return refuse("not_found", "there is no run %d", run)
 		} else if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, "select 1 from projects where id = (select project_id from runs where id = $1) for no key update", run); err != nil {
-			return err
-		}
-		if err := tx.QueryRow(ctx, "select status from runs where id = $1 for no key update", run).Scan(&status); err != nil {
-			return err
-		}
+		status := r.Status
 		if status == "finished" || status == "cancelled" {
 			return refuse("run_over", "run %d is already %s", run, status)
 		}
@@ -194,27 +196,25 @@ func (s *Server) SetRun(ctx context.Context, run int64, action string) error {
 		}
 		switch action {
 		case "stop":
-			if live, err = ids(ctx, tx, `select a.id from attempts a join pieces p on p.id = a.piece_id
-				where p.run_id = $1 and a.ended_at is null order by a.id`, run); err != nil {
+			if live, err = store.LiveAttemptsOfRun(tx, run); err != nil {
 				return err
 			}
 		case "cancel":
-			pieces, err := ids(ctx, tx, "select id from pieces where run_id = $1 and state not in ('accepted', 'withdrawn', 'handed_off') order by id", run)
+			pieces, err := store.OpenPieces(tx, run)
 			if err != nil {
 				return err
 			}
 			for _, id := range pieces {
-				p, err := engine.Lock(ctx, tx, id, true)
+				p, err := engine.Lock(tx, id)
 				if err != nil {
 					return err
 				}
-				if err := engine.Apply(ctx, tx, p, engine.Change{Event: m.Event{Kind: m.RunCancelled}, Reason: "the run was cancelled"}, s.now()); err != nil {
+				if err := engine.Apply(tx, p, engine.Change{Event: m.Event{Kind: m.RunCancelled}, Reason: "the run was cancelled"}, s.now()); err != nil {
 					return err
 				}
 			}
 		}
-		_, err = tx.Exec(ctx, "update runs set status = $2 where id = $1", run, to)
-		return err
+		return store.Set[store.Run](tx, run, store.Fields{"status": to})
 	})
 	if err != nil {
 		return err
@@ -224,8 +224,8 @@ func (s *Server) SetRun(ctx context.Context, run int64, action string) error {
 
 // Retry takes a piece out of Stuck, with its attempt counts reset.
 func (s *Server) Retry(ctx context.Context, piece int64, guidance string) error {
-	return s.db.Tx(ctx, "retry", func(tx pgx.Tx) error {
-		p, err := engine.Lock(ctx, tx, piece, false)
+	return s.db.Write(ctx, "retry", func(tx *store.Tx) error {
+		p, err := engine.Lock(tx, piece)
 		if errors.Is(err, engine.ErrNotFound) {
 			return refuse("not_found", "there is no piece %d", piece)
 		} else if err != nil {
@@ -235,35 +235,20 @@ func (s *Server) Retry(ctx context.Context, piece int64, guidance string) error 
 			return refuse("not_stuck", "piece %d is %s, not stuck", piece, p.Snap.State)
 		}
 		if guidance != "" {
-			if _, err := tx.Exec(ctx, "update pieces set guidance = $2 where id = $1", piece, guidance); err != nil {
+			if err := store.Set[store.Piece](tx, piece, store.Fields{"guidance": guidance}); err != nil {
 				return err
 			}
+			p.Guidance = guidance
 		}
-		return engine.Apply(ctx, tx, p, engine.Change{Event: m.Event{Kind: m.Retried}, Reason: guidance}, s.now())
+		return engine.Apply(tx, p, engine.Change{Event: m.Event{Kind: m.Retried}, Reason: guidance}, s.now())
 	})
 }
 
-type PieceLine struct {
-	Project string   `json:"project"`
-	Run     int64    `json:"run"`
-	Status  string   `json:"run_status"`
-	Piece   int64    `json:"piece"`
-	Title   string   `json:"title"`
-	State   m.State  `json:"state"`
-	Working []string `json:"working"` // "build on cheap-1 (laptop)"
-	Waiting []string `json:"waiting"` // duties with no worker yet
-	Reason  string   `json:"reason,omitempty"`
-}
-
-type WorkerLine struct {
-	Name     string     `json:"name"`
-	Revoked  bool       `json:"revoked"`
-	LastSeen *time.Time `json:"last_seen"`
-	Models   []string   `json:"models"`
-	Live     bool       `json:"live"`
-	Paused   string     `json:"paused,omitempty"`
-	Until    *time.Time `json:"paused_until,omitempty"`
-}
+type (
+	PieceLine  = store.PieceLine
+	WorkerLine = store.WorkerLine
+	Transition = store.HistoryLine
+)
 
 type Status struct {
 	Pieces  []PieceLine  `json:"pieces"`
@@ -271,42 +256,14 @@ type Status struct {
 }
 
 func (s *Server) Status(ctx context.Context) (st Status, err error) {
-	err = s.db.Tx(ctx, "status", func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `select j.name, r.id, r.status, p.id,
-				case p.kind when 'plan' then 'planning: ' else '' end || coalesce((select title from specs where piece_id = p.id order by version desc limit 1), 'no spec yet'), p.state,
-				coalesce((select array_agg(a.duty || ' on ' || a.model || ' (' || w.name || ')' || case a.doing when '' then '' else ': ' || a.doing end order by a.id) from attempts a join workers w on w.id = a.worker_id
-					where a.piece_id = p.id and a.ended_at is null), '{}'),
-				coalesce((select array_agg(duty order by id) from jobs where piece_id = p.id and status = 'ready'), '{}')
-					|| coalesce((select array_agg(purpose || ' run' order by id) from test_runs where piece_id = p.id and status in ('queued', 'running')), '{}'),
-				case when p.state = 'stuck' then coalesce((select reason from transitions where piece_id = p.id order by id desc limit 1), '') else '' end
-			from pieces p join runs r on r.id = p.run_id join projects j on j.id = r.project_id
-			where p.kind = 'goal' or p.state not in ('handed_off', 'withdrawn') order by p.id`)
-		if err != nil {
+	err = s.db.Read(ctx, func(tx *store.Tx) error {
+		if st.Pieces, err = store.StatusPieces(tx); err != nil {
 			return err
 		}
-		if st.Pieces, err = pgx.CollectRows(rows, pgx.RowToStructByPos[PieceLine]); err != nil {
-			return err
-		}
-		rows, err = tx.Query(ctx, `select name, revoked, last_seen, coalesce((select array_agg(name order by position) from worker_models where worker_id = w.id), '{}'),
-			not revoked and coalesce(last_seen > $1, false), paused, paused_until from workers w order by id`, s.now().Add(-s.cfg.Silence))
-		if err != nil {
-			return err
-		}
-		st.Workers, err = pgx.CollectRows(rows, pgx.RowToStructByPos[WorkerLine])
+		st.Workers, err = store.StatusWorkers(tx, s.now().Add(-s.cfg.Silence))
 		return err
 	})
 	return
-}
-
-type Transition struct {
-	At      time.Time `json:"at"`
-	Event   string    `json:"event"`
-	From    string    `json:"from"`
-	To      string    `json:"to"`
-	Charged string    `json:"charged,omitempty"`
-	Model   string    `json:"model,omitempty"`
-	Reason  string    `json:"reason,omitempty"`
-	Detail  string    `json:"detail,omitempty"`
 }
 
 type PieceDetail struct {
@@ -332,8 +289,8 @@ type PieceDetail struct {
 }
 
 func (s *Server) Piece(ctx context.Context, id int64) (d PieceDetail, err error) {
-	err = s.db.Tx(ctx, "piece", func(tx pgx.Tx) error {
-		p, err := engine.Lock(ctx, tx, id, false)
+	err = s.db.Read(ctx, func(tx *store.Tx) error {
+		p, err := engine.Lock(tx, id)
 		if errors.Is(err, engine.ErrNotFound) {
 			return refuse("not_found", "there is no piece %d", id)
 		} else if err != nil {
@@ -345,20 +302,22 @@ func (s *Server) Piece(ctx context.Context, id int64) (d PieceDetail, err error)
 				return err
 			}
 		}
-		if err := tx.QueryRow(ctx, "select name from projects where id = $1", p.ProjectID).Scan(&d.Project); err != nil {
+		j, err := store.Get[store.Project](tx, p.ProjectID)
+		if err != nil {
 			return err
 		}
+		d.Project = j.Name
 		if d.Proof, err = proofs(ctx, tx, p, d.Spec); err != nil {
 			return err
 		}
-		if d.Working, err = working(ctx, tx, "p.id = $1", id); err != nil {
+		if d.Working, err = store.WorkingOn(tx, id); err != nil {
 			return err
 		}
 		d.Parent = p.Parent
-		if err := tx.QueryRow(ctx, "select coalesce(array_agg(after_id order by after_id), '{}') from piece_after where piece_id = $1", id).Scan(&d.After); err != nil {
+		if d.After, err = store.After(tx, id); err != nil {
 			return err
 		}
-		if d.Pieces, err = treeLines(ctx, tx, "p.parent_id = $1", id); err != nil {
+		if d.Pieces, err = store.TreeOf(tx, id); err != nil {
 			return err
 		}
 		if sp, err := lastSplit(ctx, tx, id); err != nil {
@@ -369,26 +328,36 @@ func (s *Server) Piece(ctx context.Context, id int64) (d PieceDetail, err error)
 		if d.State == m.Accepted && p.Kind == "setup" {
 			// A piece that only checked the code kept the project's recipe, and has none of its own.
 			if p.ResultID != nil {
-				if err := tx.QueryRow(ctx, "select solution from results where id = $1", p.ResultID).Scan(&d.Solution); err != nil {
+				if d.Solution, err = solution(tx, p.ResultID); err != nil {
 					return err
 				}
 			}
 		} else if d.State == m.Accepted {
-			d.Description = &Description{}
-			if err := tx.QueryRow(ctx, `select d.summary, d.body, d.facts, r.solution from descriptions d join results r on r.id = d.result_id where d.id = $1`, p.DescID).
-				Scan(&d.Description.Summary, &d.Description.Body, &d.Facts, &d.Solution); err != nil {
+			if p.DescID == nil {
+				return store.ErrNotFound
+			}
+			desc, err := store.Get[store.Description](tx, *p.DescID)
+			if err != nil {
+				return err
+			}
+			d.Description = &Description{Summary: desc.Summary, Body: desc.Body}
+			if len(desc.Facts) > 0 && string(desc.Facts) != "null" {
+				d.Facts = &engine.Facts{}
+				if err := json.Unmarshal(desc.Facts, d.Facts); err != nil {
+					return err
+				}
+			}
+			if d.Solution, err = solution(tx, &desc.ResultID); err != nil {
 				return err
 			}
 		}
-		if err := tx.QueryRow(ctx, "select commit from landings where piece_id = $1 and status = 'landed'", id).Scan(&d.Commit); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		landed, err := store.First[store.Landing](tx, store.Where{"piece_id": id, "status": "landed"})
+		if err == nil {
+			d.Commit = landed.Commit
+		} else if !errors.Is(err, store.ErrNotFound) {
 			return err
 		}
-		rows, err := tx.Query(ctx, `select t.at, t.event, t.from_state, t.to_state, t.charged, coalesce(a.model, ''), t.reason, t.detail
-			from transitions t left join attempts a on a.id = t.attempt_id where t.piece_id = $1 order by t.id`, id)
-		if err != nil {
-			return err
-		}
-		d.History, err = pgx.CollectRows(rows, pgx.RowToStructByPos[Transition])
+		d.History, err = store.History(tx, id)
 		return err
 	})
 	return
