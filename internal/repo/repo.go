@@ -102,6 +102,27 @@ func (s *Store) Has(ctx context.Context, project int64, commit, path string) boo
 	return path == "." || git(ctx, s.path(project), io.Discard, "cat-file", "-e", commit+":"+path) == nil
 }
 
+// Exists reports whether the tree of a commit has an entry (file, folder, link or
+// submodule) at exactly this path, compared byte for byte and case-sensitively;
+// the path is not cleaned first. err is set when the commit does not exist or a
+// Git call fails.
+func (s *Store) Exists(ctx context.Context, project int64, commit, path string) (bool, error) {
+	dir := s.path(project)
+	if err := git(ctx, dir, io.Discard, "rev-parse", "--verify", "--quiet", commit+"^{commit}"); err != nil {
+		return false, fmt.Errorf("commit %q is not in the repository: %w", commit, err)
+	}
+	var out bytes.Buffer
+	if err := git(ctx, dir, &out, "ls-tree", "-r", "-t", "-z", "--name-only", "--full-tree", commit); err != nil {
+		return false, err
+	}
+	for _, name := range strings.Split(out.String(), "\x00") {
+		if name != "" && name == path {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // ID returns the object that a path names in a commit, or "" if there is none.
 func (s *Store) ID(ctx context.Context, project int64, commit, path string) string {
 	var out strings.Builder

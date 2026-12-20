@@ -625,14 +625,14 @@ func (c *call) submitTests(ctx context.Context, args json.RawMessage) (any, erro
 		return nil, err
 	}
 	audit := c.a.Key.Duty == m.Audit
-	allowed, kind := []string{"example", "hidden"}, ""
+	allowed, as := []string{"example", "hidden"}, ""
 	if audit {
 		if in.Done {
 			return nil, refuse("bad_arguments", "done is for QA; an audit ends with submit_verdict")
 		}
-		allowed, kind = []string{""}, "targeted"
+		allowed, as = []string{""}, "targeted"
 		if !c.a.BlindLocked {
-			kind = "blind"
+			as = "blind"
 		}
 	}
 	covered := map[int]bool{}
@@ -648,10 +648,21 @@ func (c *call) submitTests(ctx context.Context, args json.RawMessage) (any, erro
 		}
 		covered[t.Requirement] = true
 	}
+	if f, ok := k.(kind.Fresh); ok && c.p.Work != "toy" {
+		for i, t := range in.Tests {
+			p, err := f.Existing(ctx, c.ground(), t.Body)
+			if err != nil {
+				return nil, err
+			}
+			if p != "" {
+				return nil, refuse("file_exists", "test %d: %s is already part of the project; put the test in a new file", i+1, p)
+			}
+		}
+	}
 	added := []int64{}
 	for _, t := range in.Tests {
-		if kind != "" {
-			t.Kind = kind
+		if as != "" {
+			t.Kind = as
 		}
 		var result *int64
 		if audit {
@@ -664,7 +675,7 @@ func (c *call) submitTests(ctx context.Context, args json.RawMessage) (any, erro
 		added = append(added, row.ID)
 	}
 	if audit {
-		if kind == "blind" {
+		if as == "blind" {
 			if r := missing(tested, covered); r != 0 {
 				return nil, refuse("not_covered", "the blind tests must cover every tested requirement; %d has none", r)
 			}

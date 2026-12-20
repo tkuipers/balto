@@ -155,6 +155,22 @@ func (k *Kind) CheckTest(g kind.Ground, raw json.RawMessage) error {
 	return nil
 }
 
+var _ kind.Fresh = (*Kind)(nil)
+
+// Existing returns the test's file if the base commit already has an entry at
+// exactly that path, or "". See kind.Fresh.
+func (k *Kind) Existing(ctx context.Context, g kind.Ground, raw json.RawMessage) (string, error) {
+	t, err := ParseTest(raw)
+	if err != nil {
+		return "", err
+	}
+	found, err := k.Repos.Exists(ctx, g.Project, g.Base, t.File)
+	if err != nil || !found {
+		return "", err
+	}
+	return t.File, nil
+}
+
 func (k *Kind) CheckWrong(ctx context.Context, g kind.Ground, raw json.RawMessage) error {
 	var b Broken
 	if err := strict(raw, &b); err != nil {

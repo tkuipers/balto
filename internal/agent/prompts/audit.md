@@ -12,4 +12,6 @@ To pass it, name for each requirement the tests that prove it. For a judged requ
 
 If one of your own tests fails, first make sure that the test is fair: that the spec or the interface really says what it expects. Somebody checks your tests too.
 
+Each test you hand in must go into a new file that is not yet part of the project, and that fits the recipe's patterns for tests. A test in a file the project already has is refused.
+
 An objection must say what is wrong, where, and what happens because of it, so that somebody who has never spoken to you can put it right. Do not reveal what is in the hidden tests.

@@ -64,6 +64,17 @@ type Kind interface {
 	Explain(test json.RawMessage, o Outcome) string
 }
 
+// Fresh is a kind of work whose tests must each go into a file that the project
+// does not have yet. A kind that does not implement it has no such rule.
+type Fresh interface {
+	// Existing returns the path that a test would replace: the test's file, if the
+	// tree of commit g.Base has any entry (file, folder, link or submodule) at
+	// exactly that path, compared exactly and case-sensitively; otherwise "". The
+	// test has already passed CheckTest. err is set, and the path is "", when the
+	// repository cannot be read at g.Base, such as when that commit is missing.
+	Existing(ctx context.Context, g Ground, test json.RawMessage) (path string, err error)
+}
+
 // ProjectFault means that the project itself fails its checks, with or without the work.
 type ProjectFault struct{ Detail string }
 
