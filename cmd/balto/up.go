@@ -102,16 +102,17 @@ func up(ctx context.Context, out io.Writer) (project, note string, err error) {
 
 // ensureWorker starts a worker on this machine, unless one is connected already.
 func ensureWorker(ctx context.Context, st server.Status) error {
-	for _, w := range st.Workers {
-		if w.Live {
-			return nil
-		}
-	}
 	// The worker's name and token are kept, and made again if the server does not know them.
 	kept := filepath.Join(dataDir(), "worker.token")
 	name, token := "", ""
 	if b, err := os.ReadFile(kept); err == nil {
 		name, token, _ = strings.Cut(strings.TrimSpace(string(b)), "\n")
+	}
+	for _, w := range st.Workers {
+		// This machine's own worker still counts as connected for a moment after it was stopped.
+		if w.Live && (w.Name != name || running("worker") != 0) {
+			return nil
+		}
 	}
 	known := false
 	for _, w := range st.Workers {
@@ -203,18 +204,30 @@ func adopt(ctx context.Context) (project, note string, err error) {
 	}
 }
 
+// running returns the process of the server or the worker that up started, or 0
+// if it is gone.
+func running(name string) int {
+	b, err := os.ReadFile(filepath.Join(dataDir(), name+".pid"))
+	if err != nil {
+		return 0
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	// The number may belong to another program by now.
+	line, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if pid > 0 && strings.Contains(string(line), "\x00"+name) {
+		return pid
+	}
+	return 0
+}
+
 // down stops the server and the worker that up started.
 func down(out io.Writer) error {
 	for _, name := range []string{"worker", "serve"} {
 		file := filepath.Join(dataDir(), name+".pid")
-		b, err := os.ReadFile(file)
-		if err != nil {
+		if _, err := os.Stat(file); err != nil {
 			continue
 		}
-		pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-		// The number may belong to another program by now.
-		line, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-		if pid > 0 && strings.Contains(string(line), "\x00"+name) {
+		if pid := running(name); pid != 0 {
 			syscall.Kill(pid, syscall.SIGINT)
 			for end := time.Now().Add(40 * time.Second); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
 				if syscall.Kill(pid, 0) != nil {

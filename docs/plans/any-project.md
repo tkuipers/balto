@@ -35,7 +35,7 @@ What setup hands in, and Balto stores for the project:
 | `inputs` | The files that the Dockerfile copies in, such as lock files. They are the whole build context, and the image is built again when any of them changes |
 | `services` | Containers to run beside it, such as a database, as `box.Service` has them now |
 | `env` | Variables for every command |
-| `caches` | Folders of the image that commands may write to, such as a compiler's cache. They are kept from one container to the next, for as long as the image stays the same, so that nothing is built twice |
+| `caches` | Folders of the image that commands may write to, such as a compiler's cache. They are kept from one container to the next, for as long as the image stays the same, so that nothing is built twice. The home folder of the commands, `/home/balto`, is kept the same way without being named, since most tools keep what they built or fetched under it |
 | `check` | A quick command: formatting, compiling, linting. May be empty |
 | `test_one` | Runs one test. `{file}`, `{dir}` and `{name}` are filled in, each quoted for the shell |
 | `test_all` | Runs every test |

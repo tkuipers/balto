@@ -198,14 +198,25 @@ func Box(ctx context.Context, owner, dir string, r Recipe, writable bool) (*box.
 	return Start(ctx, owner, image, dir, r, writable)
 }
 
+// Home is the home folder of every command that a recipe runs.
+const Home = "/home/balto"
+
 // Start starts a container from an image that a recipe made.
 func Start(ctx context.Context, owner, image, dir string, r Recipe, writable bool) (*box.Container, error) {
 	// A cache belongs to an image, so that new tools or dependencies start with an empty one.
+	tag := strings.TrimPrefix(image, "balto-code:")
 	kept := map[string]string{}
 	for _, d := range r.Caches {
-		kept[fmt.Sprintf("balto-cache-%s-%x", strings.TrimPrefix(image, "balto-code:"), sha256.Sum256([]byte(d)))[:60]] = d
+		kept[fmt.Sprintf("balto-cache-%s-%x", tag, sha256.Sum256([]byte(d)))[:60]] = d
 	}
-	return box.Start(ctx, box.Spec{Owner: owner, Image: image, Dir: dir, Writable: writable, Env: r.Env, Services: r.Services,
+	// The home folder is kept too. Most tools keep what they have built or fetched
+	// under it, whether or not the recipe names the folder.
+	kept["balto-home-"+tag] = Home
+	env := map[string]string{"HOME": Home}
+	for k, v := range r.Env {
+		env[k] = v
+	}
+	return box.Start(ctx, box.Spec{Owner: owner, Image: image, Dir: dir, Writable: writable, Env: env, Services: r.Services,
 		Kept: kept, Memory: "8g", CPUs: "4"})
 }
 

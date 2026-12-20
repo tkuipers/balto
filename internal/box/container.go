@@ -118,10 +118,37 @@ func Start(ctx context.Context, s Spec) (c *Container, err error) {
 			}
 		}
 	}
+	for name := range s.Kept {
+		if err = keep(ctx, name, s.Image); err != nil {
+			return
+		}
+	}
 	args := append([]string{"run", "--detach"}, net...)
 	args = append(append(args, harden(s)...), s.Image, "infinity")
 	c.id, err = docker(ctx, args...)
 	return
+}
+
+var keeping sync.Mutex
+
+// keep makes a volume that is kept, if there is none by that name yet. A new
+// volume belongs to root, and the commands run as somebody else, so it is opened
+// to everybody once.
+func keep(ctx context.Context, name, image string) error {
+	keeping.Lock()
+	defer keeping.Unlock()
+	if _, err := docker(ctx, "volume", "inspect", name); err == nil {
+		return nil
+	}
+	if _, err := docker(ctx, "volume", "create", "--label", "balto.kept=true", name); err != nil {
+		return err
+	}
+	_, err := docker(ctx, "run", "--rm", "--user", "0", "--network", "none", "--entrypoint", "chmod",
+		"--mount", "type=volume,source="+name+",target=/kept", image, "1777", "/kept")
+	if err != nil {
+		docker(ctx, "volume", "rm", name)
+	}
+	return err
 }
 
 func ready(ctx context.Context, id string, v Service) error {
