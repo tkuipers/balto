@@ -193,12 +193,11 @@ Navigation is arrow-key driven. The same actions exist as plain commands for scr
 
 ## R8. Web view
 
-**Before any web work, read and follow both skills.** They are pinned copies for this project only, not installed as skills:
+**Before any web work, read and follow this skill.** It is a pinned copy for this project only, not installed as a skill:
 
 1. `design-skills/dashboard-design/SKILL.md` (https://github.com/d7mtg/dashboard-design, commit c8ac077). Decides what the overview shows, how it is laid out, and which charts are used.
-2. `design-skills/impeccable/SKILL.md` (https://github.com/pbakaus/impeccable, commit 637e3ad). Decides visual quality, in its Operate mode, and reviews the result with `critique`, `audit` and `harden`.
 
-If they disagree about the overview, dashboard-design wins: clarity before style. Impeccable downloads a helper program and can send usage data, so run it with `IMPECCABLE_NO_TELEMETRY=1`. As with the TUI, Tyler approves mockups before any web code is written.
+As with the TUI, Tyler approves mockups before any web code is written.
 
 **Screens**
 
